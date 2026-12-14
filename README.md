@@ -8,7 +8,7 @@
 
 - **严格单进程单核（Share-Nothing）**：主压测循环运行在单个 OS 线程（Linux 通过 `MIDGE_CPU_CORE` 绑定主线程，常驻后台线程在主线程绑核前创建以避免继承单一核掩码），彻底规避跨核任务窃取与锁竞争；单核跑满由外部水平多进程分片（`MIDGE_BOT_ID_START` 错开账号段，`MIDGE_RUN_ID` 统一归类指标与日志）。
 - **`gnet` 式共享热缓冲 + Lazy Read + 32B `ConnHot` / `TaskSlot`**：空闲连接缓冲占用为 **0 字节**；常规整包收发全在常驻 L1/L2 Cache 的全局共享热缓冲完成，仅半包/背压按需向两档 `BufPool` 借块并即时归还。4,000 个活跃有状态 TCP 机器人单核实测（`~86k pkt/s`，全功能开启每包超时、RTT 直方图、TTL 在途表、慢 `poll` 监控与异步 JSON 日志）下零错误、零慢 poll，macOS `peak memory footprint` 仅 **26.9 MB**（详细本地基准、历史对照记录与边界说明见 [docs/BENCHMARK.md](docs/BENCHMARK.md)）。
-- **单 Bot 全双工与托管心跳**：内置零分配 `select2` / `select3_fair` 与协议无关的 `run_tcp_duplex` / `run_tls_duplex` / `run_ws_duplex`，共享 `&mut S` 状态与按真实读入字节续期的独立读超时，在同一条长连接上并发驱动**被动收包 + 框架托管错峰心跳 + 主动业务动作**（执行器级统一 `coop` 公平预算，TLS/WS 常规写入在 `select2` 背压期取消安全且自动并发读写防双向窗口死锁，完整黄金模板见 `crates/midge-demo/src/cases/game_duplex.rs`）。
+- **脚本优先与拉取式全双工**：所有用例统一用单一 `midge::script(run)`（普通 `async fn`）+ 零额外依赖声明宏 `case_spec!` / `env_group!` 编写（编译期校验时间/地址/速率单位后缀、强绑定监控/阶段槽位、零 OOP 壳子与链式样板）；引擎绝不隐式重启 Bot，一次性初始化与断线重连策略由业务脚本通过 `ctx.backoff` / `err.is_transient_network()` 显式掌控；全双工默认采用单 Future 拉取事件循环 `TcpEvents` / `TlsEvents` / `WsEvents` + 平铺 `EventsConfig` 与 `RpcTracker<K>`（自动按协议白名单导出 `midge_rpc_*` 指标并保证在途计数守恒；同时保留 `select2` / `select3_fair` 与 `run_*_duplex` 兼容，黄金模板见 `crates/midge-demo/src/client.rs` 与 `crates/midge-demo/src/cases/game_duplex.rs`）。
 - **协议无关零拷贝丢包与 Protobuf 零分配部分解析**：支持 `ParseDecision::Skip(n)` 与超大包流式跳过 `SkipStreaming`（2,000 机器人 10 秒跳过 **565.1 MB** 的 24 KiB 快照载荷 / 总下行 **591.9 MB**，macOS `peak memory footprint` 仅 **10.6 MB**），并内置公开的 `midge::pb_wire::PbCursor` 按 wire-format 只解析业务关心字段。
 - **反相位波动与精准监控**：全局时钟网格锚定的 `StaggeredTicker`（取消安全）、O(1) FIFO 预约 `RateLimiter`（消除万级惊群）、wire 级收发时间戳、白名单固定桶 Prometheus Histogram、分类错误统计、慢 `poll` 监控（跨 `.await` 精准归属 `bot_id`/`stage`）、Unix self-pipe 异步信号安全停机与开箱即用的 Grafana Dashboard JSON。
 - **容器 / Loki / AI 友好的结构化日志**：默认输出 **NDJSON 到 `stdout`**，强制区分 `scope="engine" | "cluster" | "metrics"` 与 `scope="bot"`（业务日志通过 `BotCtx` 自动附带 `run_id`、`case`、`instance_id`、`bot_id`、`bot_index`、`stage`）。
@@ -19,7 +19,7 @@
 ```text
 AGENTS.md                      # 唯一 AI 与工程规范真源（Claude / GPT / Gemini 通用）
 .agents/skills/midge-onboard/  # AI 业务接入工作流 Skill（含 6 步接入指南与四级验收门禁）
-LICENSE-MIT / LICENSE-APACHE   # MIT / Apache-2.0 双许可
+LICENSE / NOTICE               # Apache-2.0 许可与署名声明
 clippy.toml                    # 静态质量门禁规则（业务层额外禁用无界容器）
 proto/midge_cluster.proto      # 可选单连接跨集群协同 Proto3 协议规范
 deploy/                        # 开箱即用的 Grafana Dashboard JSON 与 Prometheus docker-compose
@@ -29,7 +29,7 @@ scripts/check.sh               # 一键全量质量门禁（fmt + clippy 全 fea
 scripts/bench.sh               # 一键本地 Release 压测基准脚本
 crates/
   midge/                       # 框架核心 crate
-  midge-demo/                  # 业务接入黄金模板（tcp_echo / game_duplex / udp_burst / http_login + 对抗测试）
+  midge-demo/                  # 业务接入黄金模板（client + flows + tcp_echo/game_duplex/udp_burst/http_login + 对抗与注释契约测试）
   midge-bench-server/          # 本地轻量 Mock TCP/UDP/HTTP 服务端
 ```
 
@@ -98,4 +98,4 @@ GAME_DUPLEX_LOGIN_RATE=5000 \
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
+Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution details.

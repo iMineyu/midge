@@ -26,7 +26,7 @@ use midge::data::{Resettable, ReusableBuf};
 use midge::env::{EnvSchema, MapEnv, ValidatedEnv};
 use midge::log::LogLevel;
 use midge::metrics::MetricRegistry;
-use midge::runner::{BotCase, BotSession, CaseFactory, EngineConfig, ErrorPolicy, run_case};
+use midge::runner::{BotCase, BotSession, CaseFactory, EngineConfig, run_case};
 use midge::{BotCtx, MidgeError, ParseDecision, Result};
 use midge_demo::proto::{HEADER_LEN, OP_ECHO_REQ, OP_ECHO_RESP, encode_frame, try_decode_frame};
 
@@ -102,7 +102,6 @@ fn test_engine_cfg(run_id: &str, duration_sec: u64) -> EngineConfig {
         spawn_rate: 100.0,
         duration_sec,
         conn_buf_cap: 8 * 1024,
-        error_policy: ErrorPolicy::ExitBot,
         log_level: LogLevel::Warn,
         summary_interval_sec: 0,
         install_signal_handlers: false,

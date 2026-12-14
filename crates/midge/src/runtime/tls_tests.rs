@@ -10,7 +10,7 @@ use crate::data::Resettable;
 use crate::env::{EnvSchema, MapEnv, ValidatedEnv};
 use crate::log::LogLevel;
 use crate::metrics::MetricRegistry;
-use crate::runner::{BotCase, BotSession, CaseFactory, EngineConfig, ErrorPolicy, run_case};
+use crate::runner::{BotCase, BotSession, CaseFactory, EngineConfig, run_case};
 use crate::runtime::ctx::BotCtx;
 
 fn accept_bounded(listener: &TcpListener, timeout: Duration) -> Option<std::net::TcpStream> {
@@ -513,7 +513,6 @@ fn tls_handshake_peer_fin_returns_unexpected_eof_immediately() {
         bots: 1,
         spawn_rate: 10.0,
         duration_sec: 5,
-        error_policy: ErrorPolicy::ExitBot,
         log_level: LogLevel::Warn,
         summary_interval_sec: 0,
         install_signal_handlers: false,
@@ -726,7 +725,6 @@ fn tls_shutdown_closes_write_permanently_and_cancel_normal_send_never_poisons() 
         spawn_rate: 10.0,
         duration_sec: 6,
         conn_buf_cap: 8 * 1024,
-        error_policy: ErrorPolicy::ExitBot,
         log_level: LogLevel::Warn,
         summary_interval_sec: 0,
         install_signal_handlers: false,
@@ -944,7 +942,6 @@ fn tls_idle_duplex_wakes_and_flushes_pending_plain_from_external_send_bytes() {
         spawn_rate: 10.0,
         duration_sec: 6,
         conn_buf_cap: 8192,
-        error_policy: ErrorPolicy::ExitBot,
         log_level: LogLevel::Warn,
         summary_interval_sec: 0,
         install_signal_handlers: false,
@@ -1123,7 +1120,6 @@ fn tls_duplex_callback_send_bytes_shares_256k_write_budget() {
         spawn_rate: 10.0,
         duration_sec: 4,
         conn_buf_cap: 16 * 1024,
-        error_policy: ErrorPolicy::ExitBot,
         log_level: LogLevel::Warn,
         summary_interval_sec: 0,
         install_signal_handlers: false,
@@ -1360,7 +1356,6 @@ fn tls_duplex_shares_coop_skip_budget_across_delivered_packets() {
         spawn_rate: 10.0,
         duration_sec: 4,
         conn_buf_cap: 512 * 1024 + 64,
-        error_policy: ErrorPolicy::ExitBot,
         log_level: LogLevel::Warn,
         summary_interval_sec: 0,
         install_signal_handlers: false,
@@ -1584,7 +1579,6 @@ fn tls_standalone_recv_flushes_queued_768k_send_bytes_without_stalling() {
         spawn_rate: 10.0,
         duration_sec: 4,
         conn_buf_cap: 1024 * 1024,
-        error_policy: ErrorPolicy::ExitBot,
         log_level: LogLevel::Warn,
         summary_interval_sec: 0,
         install_signal_handlers: false,
@@ -1612,7 +1606,7 @@ fn tls_streaming_write_with_concurrent_normal_send_never_livelocks() {
     use crate::env::{EnvSchema, MapEnv, ValidatedEnv};
     use crate::log::LogLevel;
     use crate::metrics::MetricRegistry;
-    use crate::runner::{BotCase, BotSession, CaseFactory, EngineConfig, ErrorPolicy, run_case};
+    use crate::runner::{BotCase, BotSession, CaseFactory, EngineConfig, run_case};
     use crate::runtime::duplex::{Either2, select2};
     use std::future::Future;
     use std::io::{Read, Write};
@@ -1759,7 +1753,6 @@ fn tls_streaming_write_with_concurrent_normal_send_never_livelocks() {
         bots: 2,
         spawn_rate: 1000.0,
         duration_sec: 4,
-        error_policy: ErrorPolicy::ExitBot,
         log_level: LogLevel::Warn,
         summary_interval_sec: 0,
         install_signal_handlers: false,
@@ -1775,4 +1768,117 @@ fn tls_streaming_write_with_concurrent_normal_send_never_livelocks() {
     assert_eq!(report.final_metrics.errors_total, 0);
     assert!(ok.load(Ordering::Acquire));
     assert_eq!(ticks.load(Ordering::Relaxed), 5);
+}
+
+#[test]
+fn tls_events_pull_roundtrip_heartbeat_packet_and_deadline() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::case_spec;
+    use crate::runtime::events::{Deadline, Event, EventsConfig, TlsEvents};
+    use crate::script::script;
+
+    let server_cfg = make_test_server_cfg();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv = thread::spawn(move || {
+        let Some(mut tcp) = accept_bounded(&listener, Duration::from_secs(5)) else {
+            return;
+        };
+        let mut server = rustls::ServerConnection::new(server_cfg).unwrap();
+        while server.is_handshaking() {
+            let _ = server.complete_io(&mut tcp).unwrap();
+        }
+        let mut stream = rustls::Stream::new(&mut server, &mut tcp);
+        let mut hb = [0u8; 4];
+        stream.read_exact(&mut hb).unwrap();
+        assert_eq!(&hb, b"PING");
+        stream.write_all(b"PONG").unwrap();
+        stream.flush().unwrap();
+        #[allow(clippy::disallowed_methods)]
+        thread::sleep(Duration::from_millis(120));
+    });
+
+    case_spec! {
+        /// TLS Pull event loop test.
+        tls_events_test as TlsEventsCfg {
+            env {
+                /// Target TLS address
+                target_addr: std::net::SocketAddr,
+            }
+        }
+    }
+
+    static GOT_PONG: AtomicBool = AtomicBool::new(false);
+    static GOT_DEADLINE: AtomicBool = AtomicBool::new(false);
+
+    async fn run_tls(ctx: &mut BotCtx, cfg: &TlsEventsCfg) -> Result<()> {
+        let tls_cfg = TlsConfig::insecure_skip_verify();
+        let tls = ctx
+            .connect_tls(
+                cfg.target_addr,
+                "localhost",
+                &tls_cfg,
+                Duration::from_secs(3),
+            )
+            .await?;
+        let mut io = TlsEvents::new(
+            ctx,
+            &tls,
+            EventsConfig {
+                idle_timeout: Some(Duration::from_secs(2)),
+                heartbeat: Some(Duration::from_millis(20)),
+                ..Default::default()
+            },
+        )?;
+        let mut sent_hb = false;
+        let end = Deadline::after(ctx, Duration::from_millis(100));
+        loop {
+            match io
+                .next(ctx, Some(end), |buf| {
+                    if buf.len() < 4 {
+                        Ok(ParseDecision::Incomplete)
+                    } else {
+                        Ok(ParseDecision::Emit(4, [buf[0], buf[1], buf[2], buf[3]]))
+                    }
+                })
+                .await?
+            {
+                Event::Heartbeat if !sent_hb => {
+                    tls.send_bytes(b"PING")?;
+                    sent_hb = true;
+                }
+                Event::Heartbeat => {}
+                Event::Packet(msg) => {
+                    assert_eq!(&msg, b"PONG");
+                    GOT_PONG.store(true, Ordering::Relaxed);
+                }
+                Event::Deadline => {
+                    GOT_DEADLINE.store(true, Ordering::Relaxed);
+                    break;
+                }
+                Event::Action | Event::Stopping => break,
+            }
+        }
+        Ok(())
+    }
+
+    let mut env = MapEnv::new();
+    env.insert("TLS_EVENTS_TEST_TARGET_ADDR", addr.to_string());
+    let cfg = EngineConfig {
+        run_id: "test-tls-events".to_string(),
+        bots: 1,
+        spawn_rate: 100.0,
+        duration_sec: 4,
+        log_level: LogLevel::Warn,
+        summary_interval_sec: 0,
+        install_signal_handlers: false,
+        ..EngineConfig::default()
+    };
+    let report = run_case(&script(run_tls), cfg, &env).unwrap();
+    srv.join().unwrap();
+    assert_eq!(report.final_metrics.errors_total, 0);
+    assert!(GOT_PONG.load(Ordering::Relaxed));
+    assert!(GOT_DEADLINE.load(Ordering::Relaxed));
 }

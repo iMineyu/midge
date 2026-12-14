@@ -5,6 +5,7 @@
 //! 2. 业务用例参数强制使用 `<CASE_NAME>_<PARAM>[_<UNIT>]` 前缀，不加 `MIDGE_`；
 //! 3. 每个参数必须声明清晰中文说明，支持 `--describe-env` 一键导出。
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 
@@ -78,11 +79,11 @@ impl EnvValueType {
 /// 单条业务用例环境变量规范声明。
 #[derive(Debug, Clone)]
 pub struct EnvVarSpec {
-    pub name: &'static str,
+    pub name: Cow<'static, str>,
     pub value_type: EnvValueType,
     pub required: bool,
-    pub default: Option<&'static str>,
-    pub description: &'static str,
+    pub default: Option<Cow<'static, str>>,
+    pub description: Cow<'static, str>,
 }
 
 /// 单个压测用例完整的环境变量 Schema。
@@ -125,11 +126,11 @@ impl EnvSchema {
         description: &'static str,
     ) -> Self {
         self.vars.push(EnvVarSpec {
-            name,
+            name: Cow::Borrowed(name),
             value_type,
             required: true,
             default: None,
-            description,
+            description: Cow::Borrowed(description),
         });
         self
     }
@@ -143,13 +144,18 @@ impl EnvSchema {
         description: &'static str,
     ) -> Self {
         self.vars.push(EnvVarSpec {
-            name,
+            name: Cow::Borrowed(name),
             value_type,
             required: false,
-            default: Some(default),
-            description,
+            default: Some(Cow::Borrowed(default)),
+            description: Cow::Borrowed(description),
         });
         self
+    }
+
+    /// 追加一条动态前缀或自定义 `EnvVarSpec`（供 `case_spec!` / `env_group!` 无泄漏拼装使用）。
+    pub fn push_var(&mut self, spec: EnvVarSpec) {
+        self.vars.push(spec);
     }
 
     /// 合并公共子流程（`flows/`）导出的环境变量片段。
@@ -194,9 +200,11 @@ impl EnvSchema {
                     spec.name
                 )));
             }
-            if spec.description.trim().is_empty() {
+            if spec.description.trim().is_empty()
+                || !spec.description.chars().any(char::is_alphanumeric)
+            {
                 return Err(MidgeError::InvalidEnv(format!(
-                    "环境变量 `{}` 缺少中文用途说明（必须写人话描述）",
+                    "env var `{}` must provide a non-empty description",
                     spec.name
                 )));
             }
@@ -210,14 +218,14 @@ impl EnvSchema {
         let mut resolved = HashMap::with_capacity(self.vars.len());
 
         for spec in &self.vars {
-            let raw = match source.get(spec.name) {
+            let raw = match source.get(spec.name.as_ref()) {
                 Some(v) if !v.trim().is_empty() => v,
                 _ => {
-                    if let Some(def) = spec.default {
+                    if let Some(ref def) = spec.default {
                         def.to_string()
                     } else if spec.required {
                         return Err(MidgeError::InvalidEnv(format!(
-                            "缺少必填环境变量 `{}`（{}）",
+                            "missing required env var `{}` ({})",
                             spec.name, spec.description
                         )));
                     } else {
@@ -226,29 +234,33 @@ impl EnvSchema {
                 }
             };
 
-            let parsed = parse_value(spec.name, spec.value_type, &raw)?;
+            let parsed = parse_value(spec.name.as_ref(), spec.value_type, &raw)?;
             resolved.insert(spec.name.to_string(), parsed);
         }
 
         Ok(ValidatedEnv { values: resolved })
     }
 
-    /// 渲染供 `--describe-env` 输出的清晰参数说明清单。
+    /// 渲染供 `--describe-env` 输出的参数说明清单（框架标签用英文，业务描述按原样透出）。
     pub fn render_description(&self, case_desc: &str) -> String {
         let mut out = String::new();
-        out.push_str(&format!("用例名称: {}\n", self.case_name));
-        out.push_str(&format!("用例说明: {case_desc}\n"));
-        out.push_str(&format!("变量前缀: {}\n\n", self.required_prefix));
+        out.push_str(&format!("Case: {}\n", self.case_name));
+        out.push_str(&format!("Description: {case_desc}\n"));
+        out.push_str(&format!("Env prefix: {}\n\n", self.required_prefix));
         if self.vars.is_empty() {
-            out.push_str("（本用例无需额外业务环境变量）\n");
+            out.push_str("(No case-specific environment variables)\n");
             return out;
         }
-        out.push_str("环境变量清单:\n");
+        out.push_str("Environment variables:\n");
         for spec in &self.vars {
-            let req = if spec.required { "必填" } else { "可选" };
-            let def = spec.default.unwrap_or("-");
+            let req = if spec.required {
+                "required"
+            } else {
+                "optional"
+            };
+            let def = spec.default.as_deref().unwrap_or("-");
             out.push_str(&format!(
-                "  - {} [{} | {} | 默认: {}]\n    {}\n",
+                "  - {} [{} | {} | default: {}]\n    {}\n",
                 spec.name,
                 spec.value_type.as_str(),
                 req,

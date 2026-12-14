@@ -19,16 +19,21 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::data::ReusableBuf;
-use crate::error::{MidgeError, Result};
+#[cfg(any(feature = "tls", feature = "ws"))]
+use crate::error::MidgeError;
+use crate::error::Result;
 use crate::metrics::MetricSlot;
 use crate::runtime::ParseDecision;
-use crate::runtime::ctx::{BotCtx, TcpHandle, yield_once};
+#[cfg(any(feature = "tls", feature = "ws"))]
+use crate::runtime::ctx::yield_once;
+use crate::runtime::ctx::{BotCtx, TcpHandle};
 #[cfg(feature = "tls")]
 use crate::runtime::tls::TlsHandle;
 #[cfg(feature = "ws")]
 use crate::runtime::ws::{WsHandle, WsOpcode, WsRecvStep, WsRecvWriteMode};
 
 /// 若连接底层有新的正数字节读取进展，则单调续期读静默截止时间（绝不因旧到达时间戳倒退截止点）。
+#[cfg(any(feature = "tls", feature = "ws", test))]
 #[inline]
 fn refresh_rx_deadline(
     cur_rx_ns: u64,
@@ -273,90 +278,36 @@ where
     FOnPkt: FnMut(&mut S, &mut BotCtx, P, &TcpHandle) -> Result<LoopControl>,
     FOnAct: FnMut(&mut S, &mut BotCtx, &TcpHandle) -> Result<LoopControl>,
 {
-    let mut hb_ticker = heartbeat
-        .as_ref()
-        .map(|hb| ctx.staggered_ticker(hb.interval, hb.jitter));
-    let mut act_ticker = action_interval.map(|dur| ctx.staggered_ticker(dur, Duration::ZERO));
-    let read_timeout_ns = read_timeout.as_nanos().min(u128::from(u64::MAX)) as u64;
-    let mut read_deadline_ns = ctx.now_ns().saturating_add(read_timeout_ns);
-    let mut last_rx_progress_ns = conn.last_rx_progress_ns();
-    let mut turn: u8 = 0;
+    use crate::runtime::events::{Event, TcpEvents};
+
+    let mut events = TcpEvents::new_for_legacy_duplex(
+        ctx,
+        conn,
+        read_timeout,
+        heartbeat.as_ref().map(|hb| (hb.interval, hb.jitter)),
+        action_interval,
+    );
 
     loop {
-        if ctx.is_stopping() {
-            return Ok(());
-        }
-        if crate::runtime::coop::is_exhausted() {
-            yield_once().await;
-            continue;
-        }
-
-        let decision = {
-            let recv_fut =
-                conn.recv_decide_until(read_deadline_ns, false, |slice| framer(state, slice));
-            let hb_fut = async {
-                match hb_ticker.as_mut() {
-                    Some(t) => t.tick().await,
-                    None => std::future::pending().await,
-                }
-            };
-            let act_fut = async {
-                match act_ticker.as_mut() {
-                    Some(t) => t.tick().await,
-                    None => std::future::pending().await,
-                }
-            };
-            select3_fair(turn, recv_fut, hb_fut, act_fut).await
-        };
-        turn = turn.wrapping_add(1);
-
-        // 若期间实际从内核读入正数字节（含被 Skip/SkipStreaming 跳过的广播或半包），
-        // 严格按实际读入时刻续期读静默截止时间，绝不因处理延迟放宽静默窗口。
-        let rx_advanced = refresh_rx_deadline(
-            conn.last_rx_progress_ns(),
-            &mut last_rx_progress_ns,
-            &mut read_deadline_ns,
-            read_timeout_ns,
-        );
-
-        match decision {
-            Either3::First(Ok(pkt)) => {
+        let ev = events.next(ctx, None, |slice| framer(state, slice)).await?;
+        match ev {
+            Event::Packet(pkt) => {
                 if on_packet(state, ctx, pkt, conn)? == LoopControl::Stop {
                     return Ok(());
                 }
             }
-            Either3::First(Err(MidgeError::Timeout))
-                if rx_advanced && ctx.now_ns() < read_deadline_ns =>
-            {
-                // 本轮底层确实有新字节到达但尚未凑出业务包（如连续跳包或大包半包），按新截止时间续读。
-            }
-            Either3::First(Err(MidgeError::Cancelled)) if ctx.is_stopping() => {
-                return Ok(());
-            }
-            Either3::First(Err(err)) => return Err(err),
-
-            Either3::Second(Ok(())) => {
-                crate::runtime::coop::consume_ops(1);
+            Event::Heartbeat => {
                 if let Some(ref mut hb) = heartbeat {
                     conn.send_fast_with(|wb| (hb.encode)(state, wb))?;
                     ctx.metrics().record_tx_packet(hb.metric_slot);
                 }
             }
-            Either3::Second(Err(MidgeError::Cancelled)) if ctx.is_stopping() => {
-                return Ok(());
-            }
-            Either3::Second(Err(err)) => return Err(err),
-
-            Either3::Third(Ok(())) => {
-                crate::runtime::coop::consume_ops(1);
+            Event::Action => {
                 if on_action(state, ctx, conn)? == LoopControl::Stop {
                     return Ok(());
                 }
             }
-            Either3::Third(Err(MidgeError::Cancelled)) if ctx.is_stopping() => {
-                return Ok(());
-            }
-            Either3::Third(Err(err)) => return Err(err),
+            Event::Stopping | Event::Deadline => return Ok(()),
         }
     }
 }
@@ -790,9 +741,7 @@ mod tests {
         use crate::env::{EnvSchema, MapEnv, ValidatedEnv};
         use crate::log::LogLevel;
         use crate::metrics::MetricRegistry;
-        use crate::runner::{
-            BotCase, BotSession, CaseFactory, EngineConfig, ErrorPolicy, run_case,
-        };
+        use crate::runner::{BotCase, BotSession, CaseFactory, EngineConfig, run_case};
 
         // 构造 6 组交替帧：[128 KiB 跳过快照 ('S')] + [1B 交付事件 ('E')]（共 768 KiB + 6B）。
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -946,7 +895,6 @@ mod tests {
             spawn_rate: 10.0,
             duration_sec: 4,
             conn_buf_cap: 512 * 1024,
-            error_policy: ErrorPolicy::ExitBot,
             log_level: LogLevel::Warn,
             summary_interval_sec: 0,
             install_signal_handlers: false,
@@ -973,9 +921,7 @@ mod tests {
         use crate::env::{EnvSchema, MapEnv, ValidatedEnv};
         use crate::log::LogLevel;
         use crate::metrics::MetricRegistry;
-        use crate::runner::{
-            BotCase, BotSession, CaseFactory, EngineConfig, ErrorPolicy, run_case,
-        };
+        use crate::runner::{BotCase, BotSession, CaseFactory, EngineConfig, run_case};
         use std::net::UdpSocket;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1118,7 +1064,6 @@ mod tests {
             bots: 2,
             spawn_rate: 1000.0,
             duration_sec: 3,
-            error_policy: ErrorPolicy::ExitBot,
             log_level: LogLevel::Warn,
             summary_interval_sec: 0,
             install_signal_handlers: false,

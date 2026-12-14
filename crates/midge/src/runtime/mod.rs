@@ -3,6 +3,7 @@
 pub(crate) mod coop;
 pub(crate) mod ctx;
 pub(crate) mod duplex;
+pub mod events;
 pub(crate) mod executor;
 pub(crate) mod http;
 pub(crate) mod reactor;
@@ -20,6 +21,11 @@ pub use duplex::{
     Either2, Either3, HeartbeatConfig, LoopControl, Select2, Select3, run_tcp_duplex, select2,
     select3, select3_fair,
 };
+#[cfg(feature = "tls")]
+pub use events::TlsEvents;
+#[cfg(feature = "ws")]
+pub use events::WsEvents;
+pub use events::{Deadline, Event, EventsConfig, TcpEvents};
 pub use http::{HttpHandle, HttpResponseMeta};
 pub use reactor::{DEFAULT_CONN_BUF_CAP, MAX_UDP_DATAGRAM_BYTES};
 #[cfg(feature = "tls")]

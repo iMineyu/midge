@@ -217,6 +217,11 @@ struct ProtocolSlotMetrics {
     tx_packets: Cell<u64>,
     rx_packets: Cell<u64>,
     latency: LocalHistogram,
+    rpc_tracked: Cell<bool>,
+    rpc_expired: Cell<u64>,
+    rpc_aborted: Cell<u64>,
+    rpc_untracked_tx: Cell<u64>,
+    rpc_unmatched_rx: Cell<u64>,
 }
 
 impl ProtocolSlotMetrics {
@@ -225,6 +230,11 @@ impl ProtocolSlotMetrics {
             tx_packets: Cell::new(0),
             rx_packets: Cell::new(0),
             latency: LocalHistogram::new(),
+            rpc_tracked: Cell::new(false),
+            rpc_expired: Cell::new(0),
+            rpc_aborted: Cell::new(0),
+            rpc_untracked_tx: Cell::new(0),
+            rpc_unmatched_rx: Cell::new(0),
         }
     }
 }
@@ -233,7 +243,6 @@ impl ProtocolSlotMetrics {
 pub struct LocalMetrics {
     registry: MetricRegistry,
     pub(crate) active_bots: Cell<i64>,
-    pub(crate) backoff_bots: Cell<i64>,
     pub(crate) active_tcp_conns: Cell<i64>,
     pub(crate) active_udp_conns: Cell<i64>,
     pub(crate) connect_ok_total: Cell<u64>,
@@ -245,7 +254,6 @@ pub struct LocalMetrics {
     pub(crate) rx_skipped_packets_total: Cell<u64>,
     pub(crate) errors_total: Cell<u64>,
     pub(crate) errors_by_kind: [Cell<u64>; 7],
-    pub(crate) bot_restarts_total: Cell<u64>,
     pub(crate) container_evictions_total: Cell<u64>,
     pub(crate) slow_poll_total: Cell<u64>,
     pub(crate) loop_ticks_total: Cell<u64>,
@@ -275,7 +283,6 @@ impl LocalMetrics {
         Self {
             registry,
             active_bots: Cell::new(0),
-            backoff_bots: Cell::new(0),
             active_tcp_conns: Cell::new(0),
             active_udp_conns: Cell::new(0),
             connect_ok_total: Cell::new(0),
@@ -287,7 +294,6 @@ impl LocalMetrics {
             rx_skipped_packets_total: Cell::new(0),
             errors_total: Cell::new(0),
             errors_by_kind: std::array::from_fn(|_| Cell::new(0)),
-            bot_restarts_total: Cell::new(0),
             container_evictions_total: Cell::new(0),
             slow_poll_total: Cell::new(0),
             loop_ticks_total: Cell::new(0),
@@ -362,10 +368,74 @@ impl LocalMetrics {
     /// 按错误大类精准累加错误计数。
     #[inline]
     pub fn record_error_kind(&self, kind: ErrorKind) {
+        self.add_error_kind_n(kind, 1);
+    }
+
+    /// 按错误大类批量累加 `count` 次错误（替代逐条循环累加）。
+    #[inline]
+    pub fn add_error_kind_n(&self, kind: ErrorKind, count: u64) {
+        if count == 0 {
+            return;
+        }
         self.errors_total
-            .set(self.errors_total.get().wrapping_add(1));
+            .set(self.errors_total.get().wrapping_add(count));
         let idx = error_kind_idx(kind);
-        self.errors_by_kind[idx].set(self.errors_by_kind[idx].get().wrapping_add(1));
+        self.errors_by_kind[idx].set(self.errors_by_kind[idx].get().wrapping_add(count));
+    }
+
+    #[inline]
+    pub(crate) fn mark_rpc_tracked(&self, slot: MetricSlot) {
+        if let Some(entry) = self.protocol_slots.get(slot.0 as usize) {
+            entry.rpc_tracked.set(true);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn add_rpc_expired(&self, slot: MetricSlot, count: u64) {
+        if count == 0 {
+            return;
+        }
+        if let Some(entry) = self.protocol_slots.get(slot.0 as usize) {
+            entry.rpc_tracked.set(true);
+            entry
+                .rpc_expired
+                .set(entry.rpc_expired.get().wrapping_add(count));
+        }
+        self.add_container_evictions(count);
+        self.add_error_kind_n(ErrorKind::Timeout, count);
+    }
+
+    #[inline]
+    pub(crate) fn add_rpc_aborted(&self, slot: MetricSlot, count: u64) {
+        if count == 0 {
+            return;
+        }
+        if let Some(entry) = self.protocol_slots.get(slot.0 as usize) {
+            entry.rpc_tracked.set(true);
+            entry
+                .rpc_aborted
+                .set(entry.rpc_aborted.get().wrapping_add(count));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn inc_rpc_untracked_tx(&self, slot: MetricSlot) {
+        if let Some(entry) = self.protocol_slots.get(slot.0 as usize) {
+            entry.rpc_tracked.set(true);
+            entry
+                .rpc_untracked_tx
+                .set(entry.rpc_untracked_tx.get().wrapping_add(1));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn inc_rpc_unmatched_rx(&self, slot: MetricSlot) {
+        if let Some(entry) = self.protocol_slots.get(slot.0 as usize) {
+            entry.rpc_tracked.set(true);
+            entry
+                .rpc_unmatched_rx
+                .set(entry.rpc_unmatched_rx.get().wrapping_add(1));
+        }
     }
 
     /// 登记一条低频去重错误样本（上限 8 条，用于退出诊断快速定位阴间问题）。
@@ -400,7 +470,6 @@ impl LocalMetrics {
     /// 原地写入既有 `MetricsSnapshot`（主线程每 250ms 发布的零堆分配快路径）。
     pub fn publish_into(&self, dst: &mut MetricsSnapshot, reset_recent_tick: bool) {
         dst.active_bots = self.active_bots.get();
-        dst.backoff_bots = self.backoff_bots.get();
         dst.active_tcp_conns = self.active_tcp_conns.get();
         dst.active_udp_conns = self.active_udp_conns.get();
         dst.connect_ok_total = self.connect_ok_total.get();
@@ -418,7 +487,6 @@ impl LocalMetrics {
         {
             *d = s.get();
         }
-        dst.bot_restarts_total = self.bot_restarts_total.get();
         dst.container_evictions_total = self.container_evictions_total.get();
         dst.slow_poll_total = self.slow_poll_total.get();
         dst.log_dropped_total = log::dropped_total();
@@ -452,6 +520,13 @@ impl LocalMetrics {
             d.tx_packets = s.tx_packets.get();
             d.rx_packets = s.rx_packets.get();
             s.latency.copy_into(&mut d.latency);
+            d.rpc = RpcSlotSnapshot {
+                tracked: s.rpc_tracked.get(),
+                expired_total: s.rpc_expired.get(),
+                aborted_total: s.rpc_aborted.get(),
+                untracked_tx_total: s.rpc_untracked_tx.get(),
+                unmatched_rx_total: s.rpc_unmatched_rx.get(),
+            };
         }
     }
 
@@ -467,11 +542,17 @@ impl LocalMetrics {
                 tx_packets: s.tx_packets.get(),
                 rx_packets: s.rx_packets.get(),
                 latency: s.latency.snapshot(),
+                rpc: RpcSlotSnapshot {
+                    tracked: s.rpc_tracked.get(),
+                    expired_total: s.rpc_expired.get(),
+                    aborted_total: s.rpc_aborted.get(),
+                    untracked_tx_total: s.rpc_untracked_tx.get(),
+                    unmatched_rx_total: s.rpc_unmatched_rx.get(),
+                },
             });
         }
         MetricsSnapshot {
             active_bots: self.active_bots.get(),
-            backoff_bots: self.backoff_bots.get(),
             active_tcp_conns: self.active_tcp_conns.get(),
             active_udp_conns: self.active_udp_conns.get(),
             connect_ok_total: self.connect_ok_total.get(),
@@ -483,7 +564,6 @@ impl LocalMetrics {
             rx_skipped_packets_total: self.rx_skipped_packets_total.get(),
             errors_total: self.errors_total.get(),
             errors_by_kind: std::array::from_fn(|i| self.errors_by_kind[i].get()),
-            bot_restarts_total: self.bot_restarts_total.get(),
             container_evictions_total: self.container_evictions_total.get(),
             slow_poll_total: self.slow_poll_total.get(),
             log_dropped_total: log::dropped_total(),
@@ -503,7 +583,6 @@ impl LocalMetrics {
 #[derive(Debug, Clone)]
 pub struct MetricsSnapshot {
     pub active_bots: i64,
-    pub backoff_bots: i64,
     pub active_tcp_conns: i64,
     pub active_udp_conns: i64,
     pub connect_ok_total: u64,
@@ -515,7 +594,6 @@ pub struct MetricsSnapshot {
     pub rx_skipped_packets_total: u64,
     pub errors_total: u64,
     pub errors_by_kind: [u64; 7],
-    pub bot_restarts_total: u64,
     pub container_evictions_total: u64,
     pub slow_poll_total: u64,
     pub log_dropped_total: u64,
@@ -543,6 +621,68 @@ impl MetricsSnapshot {
             .get(slot_index)
             .map(|s| (s.tx_packets, s.rx_packets, s.latency.count))
     }
+
+    /// 按注册顺序下标查询白名单协议槽位的 RPC 追踪计数。
+    #[inline]
+    pub fn rpc_slot_counts(&self, slot_index: usize) -> Option<RpcSlotSnapshot> {
+        self.protocol_slots.get(slot_index).map(|s| s.rpc)
+    }
+
+    /// 聚合全部协议槽位的 RPC 追踪总计数。
+    pub fn rpc_totals(&self) -> RpcSlotSnapshot {
+        let mut total = RpcSlotSnapshot::default();
+        for s in &self.protocol_slots {
+            if s.rpc.has_activity() {
+                total.tracked = true;
+                total.expired_total = total.expired_total.saturating_add(s.rpc.expired_total);
+                total.aborted_total = total.aborted_total.saturating_add(s.rpc.aborted_total);
+                total.untracked_tx_total = total
+                    .untracked_tx_total
+                    .saturating_add(s.rpc.untracked_tx_total);
+                total.unmatched_rx_total = total
+                    .unmatched_rx_total
+                    .saturating_add(s.rpc.unmatched_rx_total);
+            }
+        }
+        total
+    }
+
+    /// 返回启用了 RPC 追踪的各协议明细（供 `--summary-json` 导出）。
+    pub(crate) fn rpc_protocol_entries<'a>(
+        &'a self,
+        registry: &'a MetricRegistry,
+    ) -> Vec<(&'a str, RpcSlotSnapshot)> {
+        let mut out = Vec::new();
+        for (idx, &name) in registry.whitelist_names.iter().enumerate() {
+            if let Some(slot) = self.protocol_slots.get(idx)
+                && slot.rpc.has_activity()
+            {
+                out.push((name, slot.rpc));
+            }
+        }
+        out
+    }
+}
+
+/// 单个白名单协议槽位的 RPC 追踪结果计数快照。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RpcSlotSnapshot {
+    pub tracked: bool,
+    pub expired_total: u64,
+    pub aborted_total: u64,
+    pub untracked_tx_total: u64,
+    pub unmatched_rx_total: u64,
+}
+
+impl RpcSlotSnapshot {
+    #[inline]
+    pub(crate) fn has_activity(self) -> bool {
+        self.tracked
+            || self.expired_total > 0
+            || self.aborted_total > 0
+            || self.untracked_tx_total > 0
+            || self.unmatched_rx_total > 0
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -550,6 +690,7 @@ struct ProtocolSlotSnapshot {
     tx_packets: u64,
     rx_packets: u64,
     latency: HistogramSnapshot,
+    rpc: RpcSlotSnapshot,
 }
 
 /// 进程 CPU 与实时 RSS 内存采样结果。
@@ -1099,8 +1240,6 @@ pub fn render_prometheus_text(
 
     let _ = writeln!(out, "# TYPE midge_active_bots gauge");
     let _ = writeln!(out, "midge_active_bots{{{base}}} {}", snap.active_bots);
-    let _ = writeln!(out, "# TYPE midge_backoff_bots gauge");
-    let _ = writeln!(out, "midge_backoff_bots{{{base}}} {}", snap.backoff_bots);
     let _ = writeln!(out, "# TYPE midge_active_connections gauge");
     let _ = writeln!(
         out,
@@ -1167,12 +1306,6 @@ pub fn render_prometheus_text(
         );
     }
 
-    let _ = writeln!(out, "# TYPE midge_bot_restarts_total counter");
-    let _ = writeln!(
-        out,
-        "midge_bot_restarts_total{{{base}}} {}",
-        snap.bot_restarts_total
-    );
     let _ = writeln!(out, "# TYPE midge_container_evictions_total counter");
     let _ = writeln!(
         out,
@@ -1301,6 +1434,46 @@ pub fn render_prometheus_text(
                     out,
                     "midge_protocol_latency_seconds_count{{{base},protocol=\"{name_esc}\"}} {}",
                     slot.latency.count
+                );
+            }
+        }
+
+        let rpc_entries = snap.rpc_protocol_entries(registry);
+        if !rpc_entries.is_empty() {
+            let _ = writeln!(out, "# TYPE midge_rpc_expired_total counter");
+            for &(name, rpc) in &rpc_entries {
+                let name_esc = escape_prom_label(name);
+                let _ = writeln!(
+                    out,
+                    "midge_rpc_expired_total{{{base},protocol=\"{name_esc}\"}} {}",
+                    rpc.expired_total
+                );
+            }
+            let _ = writeln!(out, "# TYPE midge_rpc_aborted_total counter");
+            for &(name, rpc) in &rpc_entries {
+                let name_esc = escape_prom_label(name);
+                let _ = writeln!(
+                    out,
+                    "midge_rpc_aborted_total{{{base},protocol=\"{name_esc}\"}} {}",
+                    rpc.aborted_total
+                );
+            }
+            let _ = writeln!(out, "# TYPE midge_rpc_untracked_tx_total counter");
+            for &(name, rpc) in &rpc_entries {
+                let name_esc = escape_prom_label(name);
+                let _ = writeln!(
+                    out,
+                    "midge_rpc_untracked_tx_total{{{base},protocol=\"{name_esc}\"}} {}",
+                    rpc.untracked_tx_total
+                );
+            }
+            let _ = writeln!(out, "# TYPE midge_rpc_unmatched_rx_total counter");
+            for &(name, rpc) in &rpc_entries {
+                let name_esc = escape_prom_label(name);
+                let _ = writeln!(
+                    out,
+                    "midge_rpc_unmatched_rx_total{{{base},protocol=\"{name_esc}\"}} {}",
+                    rpc.unmatched_rx_total
                 );
             }
         }

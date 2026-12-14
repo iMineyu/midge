@@ -9,7 +9,7 @@ use crate::data::Resettable;
 use crate::env::{EnvSchema, MapEnv, ValidatedEnv};
 use crate::log::LogLevel;
 use crate::metrics::MetricRegistry;
-use crate::runner::{BotCase, BotSession, CaseFactory, EngineConfig, ErrorPolicy, run_case};
+use crate::runner::{BotCase, BotSession, CaseFactory, EngineConfig, run_case};
 use crate::runtime::ctx::BotCtx;
 use crate::runtime::{HeartbeatConfig, LoopControl, run_ws_duplex};
 
@@ -222,7 +222,6 @@ fn ws_binary_text_fragmented_ping_pong_and_close_roundtrip() {
         bots: 1,
         spawn_rate: 10.0,
         duration_sec: 5,
-        error_policy: ErrorPolicy::ExitBot,
         log_level: LogLevel::Warn,
         summary_interval_sec: 0,
         install_signal_handlers: false,
@@ -322,7 +321,6 @@ fn ws_peer_nonstandard_close_code_and_gbk_reason_close_gracefully() {
         bots: 1,
         spawn_rate: 10.0,
         duration_sec: 5,
-        error_policy: ErrorPolicy::ExitBot,
         log_level: LogLevel::Warn,
         summary_interval_sec: 0,
         install_signal_handlers: false,
@@ -483,7 +481,6 @@ fn ws_recv_cancel_safe_under_run_ws_duplex_and_rejects_bad_rsv_or_masked_server(
         bots: 1,
         spawn_rate: 10.0,
         duration_sec: 5,
-        error_policy: ErrorPolicy::ExitBot,
         log_level: LogLevel::Warn,
         summary_interval_sec: 0,
         install_signal_handlers: false,
@@ -650,7 +647,6 @@ fn ws_send_cancel_under_backpressure_never_poisons_and_releases_large_pending_tx
         spawn_rate: 10.0,
         duration_sec: 5,
         conn_buf_cap: 8192,
-        error_policy: ErrorPolicy::ExitBot,
         log_level: LogLevel::Warn,
         summary_interval_sec: 0,
         install_signal_handlers: false,
@@ -805,7 +801,6 @@ fn ws_handshake_early_hints_subprotocol_and_oversized_streaming_send() {
         bots: 1,
         spawn_rate: 10.0,
         duration_sec: 5,
-        error_policy: ErrorPolicy::ExitBot,
         log_level: LogLevel::Warn,
         summary_interval_sec: 0,
         install_signal_handlers: false,
@@ -908,7 +903,6 @@ fn wss_roundtrip_and_large_frame() {
         bots: 1,
         spawn_rate: 10.0,
         duration_sec: 5,
-        error_policy: ErrorPolicy::ExitBot,
         log_level: LogLevel::Warn,
         summary_interval_sec: 0,
         install_signal_handlers: false,
@@ -926,7 +920,7 @@ fn ws_streaming_write_with_concurrent_ping_never_livelocks_and_recv_flushes_afte
     use crate::env::{EnvSchema, MapEnv, ValidatedEnv};
     use crate::log::LogLevel;
     use crate::metrics::MetricRegistry;
-    use crate::runner::{BotCase, BotSession, CaseFactory, EngineConfig, ErrorPolicy, run_case};
+    use crate::runner::{BotCase, BotSession, CaseFactory, EngineConfig, run_case};
     use crate::runtime::duplex::{Either2, select2};
     use std::future::Future;
     use std::net::TcpListener;
@@ -1086,7 +1080,6 @@ fn ws_streaming_write_with_concurrent_ping_never_livelocks_and_recv_flushes_afte
         bots: 2,
         spawn_rate: 1000.0,
         duration_sec: 4,
-        error_policy: ErrorPolicy::ExitBot,
         log_level: LogLevel::Warn,
         summary_interval_sec: 0,
         install_signal_handlers: false,
@@ -1102,4 +1095,114 @@ fn ws_streaming_write_with_concurrent_ping_never_livelocks_and_recv_flushes_afte
     assert_eq!(report.final_metrics.errors_total, 0);
     assert!(ws_ok.load(Ordering::Acquire));
     assert_eq!(sibling_ticks.load(Ordering::Relaxed), 5);
+}
+
+#[test]
+fn ws_events_pull_roundtrip_heartbeat_message_and_deadline() {
+    use crate::case_spec;
+    use crate::runtime::events::{Deadline, Event, EventsConfig, WsEvents};
+    use crate::script::script;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv = thread::spawn(move || {
+        let Some(mut s) = accept_bounded(&listener, Duration::from_secs(5)) else {
+            return;
+        };
+        let _ = ws_server_handshake(&mut s);
+        let (op, body) = read_masked_client_frame(&mut s);
+        assert_eq!(op, OP_BINARY);
+        assert_eq!(body, b"HI");
+        write_unmasked_server_frame(&mut s, true, OP_BINARY, b"OK");
+        let (close_op, close_body) = read_masked_client_frame(&mut s);
+        assert_eq!(close_op, OP_CLOSE);
+        assert_eq!(close_body, [0x03, 0xE8, b'r', b'o', b't', b'a', b't', b'e']);
+    });
+
+    case_spec! {
+        /// WS Pull event loop test.
+        ws_events_test as WsEventsCfg {
+            env {
+                /// Target WS address
+                target_addr: std::net::SocketAddr,
+            }
+        }
+    }
+
+    static GOT_OK: AtomicBool = AtomicBool::new(false);
+    static GOT_DEADLINE: AtomicBool = AtomicBool::new(false);
+
+    async fn run_ws(ctx: &mut BotCtx, cfg: &WsEventsCfg) -> Result<()> {
+        let ws = ctx
+            .connect_ws(
+                cfg.target_addr,
+                "127.0.0.1",
+                "/ev",
+                &[],
+                Duration::from_secs(3),
+            )
+            .await?;
+        let mut io = WsEvents::new(
+            ctx,
+            &ws,
+            EventsConfig {
+                idle_timeout: Some(Duration::from_secs(2)),
+                heartbeat: Some(Duration::from_millis(20)),
+                ..Default::default()
+            },
+        )?;
+        let mut rx = ReusableBuf::with_capacity(4096);
+        let mut sent = false;
+        let end = Deadline::after(ctx, Duration::from_millis(100));
+        loop {
+            match io
+                .next(ctx, Some(end), &mut rx, |op, payload| {
+                    assert_eq!(op, WsOpcode::Binary);
+                    Ok(payload.len())
+                })
+                .await?
+            {
+                Event::Heartbeat if !sent => {
+                    ws.send_binary(b"HI", Duration::from_secs(2)).await?;
+                    sent = true;
+                }
+                Event::Heartbeat => {}
+                Event::Packet(len) => {
+                    assert_eq!(len, 2);
+                    GOT_OK.store(true, Ordering::Relaxed);
+                }
+                Event::Deadline => {
+                    GOT_DEADLINE.store(true, Ordering::Relaxed);
+                    break;
+                }
+                Event::Action | Event::Stopping => break,
+            }
+        }
+        let too_long = ws
+            .send_close_with(1000, &[b'x'; 124], Duration::from_secs(1))
+            .await;
+        assert!(matches!(too_long, Err(MidgeError::Protocol(_))));
+        ws.send_close_with(1000, b"rotate", Duration::from_secs(2))
+            .await?;
+        Ok(())
+    }
+
+    let mut env = MapEnv::new();
+    env.insert("WS_EVENTS_TEST_TARGET_ADDR", addr.to_string());
+    let cfg = EngineConfig {
+        run_id: "test-ws-events".to_string(),
+        bots: 1,
+        spawn_rate: 100.0,
+        duration_sec: 4,
+        log_level: LogLevel::Warn,
+        summary_interval_sec: 0,
+        install_signal_handlers: false,
+        ..EngineConfig::default()
+    };
+    let report = run_case(&script(run_ws), cfg, &env).unwrap();
+    srv.join().unwrap();
+    assert_eq!(report.final_metrics.errors_total, 0);
+    assert!(GOT_OK.load(Ordering::Relaxed));
+    assert!(GOT_DEADLINE.load(Ordering::Relaxed));
 }

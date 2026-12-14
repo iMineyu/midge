@@ -4,7 +4,7 @@
 //! - 严格单进程单核主循环（Linux 支持通过 `MIDGE_CPU_CORE` 绑定主线程，常驻后台线程在主线程绑核前启动，避免经 `pthread_create` 继承主核单一掩码）；
 //! - 两阶段 OS 信号停机（`SIGINT`/`SIGTERM`/`SIGHUP` 首次触发优雅收尾，二次触发强制退出，退出自动注销信号句柄）；
 //! - 全链路兜底诊断：无锁 `panic` hook、单任务慢 `poll` 监控、分类错误计数与退出错误样本；
-//! - 每个 Bot 仅在初始化时构造一次 `BotSession`，出错重启前自动调用 `reset()` 原地复用所有有界缓冲。
+//! - 每个 Bot 仅构造并执行一次 `BotSession::run`（断线重连与阶段循环由业务脚本显式掌控，引擎绝不静默重跑脚本）。
 
 use std::cell::Cell;
 use std::future::Future;
@@ -17,7 +17,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Waker;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::data::Resettable;
 use crate::env::{EnvSchema, EnvSource, ValidatedEnv};
 use crate::error::{ErrorKind, MidgeError, Result};
 use crate::log::{
@@ -28,36 +27,15 @@ use crate::metrics::{MetricRegistry, MetricsSnapshot, MonitorAgent, MonitorConfi
 use crate::runtime::ctx::{BotCtx, CoreState, sleep_until_spawn_gen};
 use crate::runtime::executor::{BotDiag, LocalExecutor, current_bot_diag};
 use crate::runtime::reactor::DEFAULT_CONN_BUF_CAP;
-use crate::time::JitteredBackoff;
 use crate::{midge_info, midge_warn};
 
-/// 单 Bot 出错或断线后的框架调度策略。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ErrorPolicy {
-    /// 出错后自动清理并按“带抖动指数退避”原地重启该 Bot（默认，防万人重连风暴）。
-    RestartWithBackoff,
-    /// 出错后结束该 Bot，不再重启。
-    ExitBot,
-}
-
-impl ErrorPolicy {
-    /// 从命令行或环境变量解析容错策略。
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "restart" | "restart-with-backoff" | "backoff" => Some(Self::RestartWithBackoff),
-            "exit" | "exit-bot" => Some(Self::ExitBot),
-            _ => None,
-        }
-    }
-}
-
-/// 单个机器人业务会话契约（每个 Bot 仅创建一次，重启时通过 `Resettable::reset` 原地复用状态）。
-pub trait BotSession: Resettable {
-    /// 执行一轮业务主逻辑（推荐用嵌套 `async fn` 表达分层状态机）。
+/// 单个机器人业务会话契约（每个 Bot 仅构造并运行一次；重连与复用由业务脚本显式管理）。
+pub trait BotSession {
+    /// 执行该 Bot 的完整生命周期主逻辑（推荐用普通 Rust `async/await`、局部容器与循环表达）。
     ///
-    /// - 返回 `Ok(())` 表示该 Bot 正常完成全部业务流程并结束；
+    /// - 返回 `Ok(())` 表示该 Bot 正常完成全部业务流程并退出；
     /// - 返回 `Err(MidgeError::Cancelled)` 表示响应框架停止信号优雅退出；
-    /// - 返回其他 `Err(_)` 时，框架将按 `ErrorPolicy` 决定退避重启或结束该 Bot。
+    /// - 返回其他 `Err(_)` 时，框架记录错误分类与限频诊断日志后结束该 Bot，不会隐式重启。
     fn run<'a>(&'a mut self, ctx: &'a mut BotCtx)
     -> Pin<Box<dyn Future<Output = Result<()>> + 'a>>;
 }
@@ -67,7 +45,7 @@ pub trait CaseFactory {
     /// 可选：注册本用例需要的核内共享无锁限速器（如限制单进程登录速率）。
     fn configure_limiters(&self, _register: &mut dyn FnMut(&str, f64, u32)) {}
 
-    /// 为指定槽位创建一个持有有界复用容器的 `BotSession`。
+    /// 为指定槽位创建一个 `BotSession`。
     fn create_session(&self, bot_id: u64, bot_index: u32) -> Box<dyn BotSession>;
 }
 
@@ -112,7 +90,7 @@ impl CaseRegistry {
         Self::default()
     }
 
-    /// 注册一个压测用例（同时检查重名）。
+    /// 注册一个压测用例（若重名则覆盖旧项；新代码推荐使用 `try_register` 防止误覆盖）。
     pub fn register<C: BotCase + 'static>(&mut self, case: C) -> &mut Self {
         let name = case.name();
         if let Some(existing) = self.cases.iter_mut().find(|c| c.name() == name) {
@@ -121,6 +99,18 @@ impl CaseRegistry {
             self.cases.push(Box::new(case));
         }
         self
+    }
+
+    /// 严格注册一个压测用例：遇到重复用例名直接返回错误，防止复制模板时静默覆盖。
+    pub fn try_register<C: BotCase + 'static>(&mut self, case: C) -> Result<&mut Self> {
+        let name = case.name();
+        if self.cases.iter().any(|c| c.name() == name) {
+            return Err(MidgeError::InvalidEnv(format!(
+                "duplicate load-test case name `{name}`"
+            )));
+        }
+        self.cases.push(Box::new(case));
+        Ok(self)
     }
 
     /// 按名称查找用例。
@@ -148,9 +138,6 @@ pub struct EngineConfig {
     pub bot_id_start: u64,
     pub cpu_core: Option<usize>,
     pub conn_buf_cap: usize,
-    pub error_policy: ErrorPolicy,
-    pub backoff_base_ms: u64,
-    pub backoff_max_ms: u64,
     pub drain_timeout_ms: u64,
     /// 单次任务 `poll` 超过该阈值（毫秒）触发慢任务告警（0 关闭，默认 5ms）。
     pub slow_poll_warn_ms: u64,
@@ -184,9 +171,6 @@ impl Default for EngineConfig {
             bot_id_start: 1,
             cpu_core: None,
             conn_buf_cap: DEFAULT_CONN_BUF_CAP,
-            error_policy: ErrorPolicy::RestartWithBackoff,
-            backoff_base_ms: 200,
-            backoff_max_ms: 5_000,
             drain_timeout_ms: DEFAULT_DRAIN_TIMEOUT_MS,
             slow_poll_warn_ms: 5,
             log_level: LogLevel::Info,
@@ -432,7 +416,8 @@ fn run_case_inner(
 
     let bot_count = engine_cfg.bots.max(1);
     let conn_cap = (bot_count as usize).saturating_mul(2).max(64);
-    let timer_prealloc = (bot_count as usize).saturating_mul(2).max(128);
+    // 全双工 Bot 可同时挂起读截止、心跳与主动动作 3 个定时器，预留 3x 槽位避免稳态扩容。
+    let timer_prealloc = (bot_count as usize).saturating_mul(3).max(128);
     let core = CoreState::new(
         conn_cap,
         engine_cfg.conn_buf_cap,
@@ -572,9 +557,6 @@ fn run_case_inner(
             idx,
             bot_count,
             launch_at_ns,
-            engine_cfg.error_policy,
-            engine_cfg.backoff_base_ms,
-            engine_cfg.backoff_max_ms,
             Rc::clone(&diag_cell),
         );
         executor.spawn_with_diag(Box::pin(fut), diag_cell);
@@ -989,6 +971,7 @@ fn run_case_inner(
             &engine_cfg.instance_id,
             elapsed_ms,
             &final_metrics,
+            core.metrics.registry(),
             &error_samples,
         )
     {
@@ -1227,6 +1210,7 @@ fn escape_json(s: &str) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_summary_json(
     path: &str,
     run_id: &str,
@@ -1234,14 +1218,35 @@ fn write_summary_json(
     instance_id: &str,
     elapsed_ms: u64,
     m: &MetricsSnapshot,
+    registry: &MetricRegistry,
     error_samples: &[String],
 ) -> std::io::Result<()> {
     let samples_json: Vec<String> = error_samples
         .iter()
         .map(|s| format!("\"{}\"", escape_json(s)))
         .collect();
+    let rpc_totals = m.rpc_totals();
+    let rpc_protos: Vec<String> = m
+        .rpc_protocol_entries(registry)
+        .into_iter()
+        .map(|(name, r)| {
+            format!(
+                "      \"{}\": {{ \"expired_total\": {}, \"aborted_total\": {}, \"untracked_tx_total\": {}, \"unmatched_rx_total\": {} }}",
+                escape_json(name),
+                r.expired_total,
+                r.aborted_total,
+                r.untracked_tx_total,
+                r.unmatched_rx_total
+            )
+        })
+        .collect();
+    let rpc_protos_body = if rpc_protos.is_empty() {
+        "{}".to_string()
+    } else {
+        format!("{{\n{}\n    }}", rpc_protos.join(",\n"))
+    };
     let payload = format!(
-        "{{\n  \"run_id\": \"{}\",\n  \"case\": \"{}\",\n  \"instance_id\": \"{}\",\n  \"elapsed_ms\": {},\n  \"active_bots\": {},\n  \"active_tcp_conns\": {},\n  \"active_udp_conns\": {},\n  \"buf_pool_in_use\": {},\n  \"buf_pool_pooled\": {},\n  \"connect_ok_total\": {},\n  \"connect_err_total\": {},\n  \"tx_packets_total\": {},\n  \"rx_packets_total\": {},\n  \"rx_skipped_packets_total\": {},\n  \"tx_bytes_total\": {},\n  \"rx_bytes_total\": {},\n  \"errors_total\": {},\n  \"errors_by_kind\": {{\n    \"connect\": {},\n    \"timeout\": {},\n    \"io\": {},\n    \"protocol\": {},\n    \"buf_overflow\": {},\n    \"cancelled\": {},\n    \"other\": {}\n  }},\n  \"bot_restarts_total\": {},\n  \"slow_poll_total\": {},\n  \"log_dropped_total\": {},\n  \"loop_ticks_total\": {},\n  \"loop_busy_ns_total\": {},\n  \"loop_max_tick_ns\": {},\n  \"error_samples\": [{}]\n}}\n",
+        "{{\n  \"run_id\": \"{}\",\n  \"case\": \"{}\",\n  \"instance_id\": \"{}\",\n  \"elapsed_ms\": {},\n  \"active_bots\": {},\n  \"active_tcp_conns\": {},\n  \"active_udp_conns\": {},\n  \"buf_pool_in_use\": {},\n  \"buf_pool_pooled\": {},\n  \"connect_ok_total\": {},\n  \"connect_err_total\": {},\n  \"tx_packets_total\": {},\n  \"rx_packets_total\": {},\n  \"rx_skipped_packets_total\": {},\n  \"tx_bytes_total\": {},\n  \"rx_bytes_total\": {},\n  \"errors_total\": {},\n  \"errors_by_kind\": {{\n    \"connect\": {},\n    \"timeout\": {},\n    \"io\": {},\n    \"protocol\": {},\n    \"buf_overflow\": {},\n    \"cancelled\": {},\n    \"other\": {}\n  }},\n  \"rpc\": {{\n    \"expired_total\": {},\n    \"aborted_total\": {},\n    \"untracked_tx_total\": {},\n    \"unmatched_rx_total\": {},\n    \"protocols\": {}\n  }},\n  \"slow_poll_total\": {},\n  \"log_dropped_total\": {},\n  \"loop_ticks_total\": {},\n  \"loop_busy_ns_total\": {},\n  \"loop_max_tick_ns\": {},\n  \"error_samples\": [{}]\n}}\n",
         escape_json(run_id),
         escape_json(case_name),
         escape_json(instance_id),
@@ -1266,7 +1271,11 @@ fn write_summary_json(
         m.errors_of(ErrorKind::BufOverflow),
         m.errors_of(ErrorKind::Cancelled),
         m.errors_of(ErrorKind::Other),
-        m.bot_restarts_total,
+        rpc_totals.expired_total,
+        rpc_totals.aborted_total,
+        rpc_totals.untracked_tx_total,
+        rpc_totals.unmatched_rx_total,
+        rpc_protos_body,
         m.slow_poll_total,
         m.log_dropped_total,
         m.loop_ticks_total,
@@ -1296,10 +1305,9 @@ fn record_tick_metrics(core: &CoreState, tick_busy_ns: u64) {
     }
 }
 
-/// RAII Bot 状态计数守卫：即使被 `executor.clear_all()` 强杀也能保证 `active_bots`/`backoff_bots` 精确归零。
+/// RAII Bot 活跃计数守卫：即使被 `executor.clear_all()` 强杀也能保证 `active_bots` 精确归零。
 struct BotStateGuard {
     core: Rc<CoreState>,
-    in_backoff: bool,
 }
 
 impl BotStateGuard {
@@ -1307,56 +1315,23 @@ impl BotStateGuard {
         core.metrics
             .active_bots
             .set(core.metrics.active_bots.get() + 1);
-        Self {
-            core,
-            in_backoff: false,
-        }
-    }
-
-    fn set_backoff(&mut self, backoff: bool) {
-        if self.in_backoff == backoff {
-            return;
-        }
-        if backoff {
-            self.core
-                .metrics
-                .active_bots
-                .set(self.core.metrics.active_bots.get() - 1);
-            self.core
-                .metrics
-                .backoff_bots
-                .set(self.core.metrics.backoff_bots.get() + 1);
-        } else {
-            self.core
-                .metrics
-                .backoff_bots
-                .set(self.core.metrics.backoff_bots.get() - 1);
-            self.core
-                .metrics
-                .active_bots
-                .set(self.core.metrics.active_bots.get() + 1);
-        }
-        self.in_backoff = backoff;
+        Self { core }
     }
 }
 
 impl Drop for BotStateGuard {
     fn drop(&mut self) {
-        if self.in_backoff {
-            self.core
-                .metrics
-                .backoff_bots
-                .set(self.core.metrics.backoff_bots.get() - 1);
-        } else {
-            self.core
-                .metrics
-                .active_bots
-                .set(self.core.metrics.active_bots.get() - 1);
-        }
+        self.core
+            .metrics
+            .active_bots
+            .set(self.core.metrics.active_bots.get() - 1);
     }
 }
 
-/// 单 Bot 外层调度状态机：Pending(平滑拉起) -> Running -> Backoff(抖动退避防风暴) -> Stopped。
+/// 单 Bot 外层调度生命周期：Pending(平滑拉起 / 集群暂停恢复) -> Running(单次执行) -> Stopped。
+///
+/// 引擎绝不在业务 `run()` 返回 `Err` 后静默重跑脚本；所有断线热恢复、重试退避与多阶段跳转均由业务脚本显式掌控，
+/// 避免一次性初始化（如账号创建）被误重做或引发协议状态错乱。
 #[allow(clippy::too_many_arguments)]
 async fn run_bot_lifecycle(
     core: Rc<CoreState>,
@@ -1365,9 +1340,6 @@ async fn run_bot_lifecycle(
     bot_index: u32,
     total_bots: u32,
     launch_at_ns: u64,
-    policy: ErrorPolicy,
-    backoff_base_ms: u64,
-    backoff_max_ms: u64,
     diag_cell: Rc<Cell<BotDiag>>,
 ) {
     // 统一处理平滑拉起与集群 `PauseSpawn`/`ResumeSpawn`：
@@ -1419,21 +1391,12 @@ async fn run_bot_lifecycle(
     }
 
     let mut ctx = BotCtx::new(Rc::clone(&core), bot_id, bot_index, total_bots, diag_cell);
-    let mut backoff = JitteredBackoff::new(bot_id, backoff_base_ms, backoff_max_ms);
-    let mut state_guard = BotStateGuard::enter_active(Rc::clone(&core));
+    let state_guard = BotStateGuard::enter_active(Rc::clone(&core));
 
-    loop {
-        if core.is_stopping() {
-            break;
-        }
-        session.reset();
+    if !core.is_stopping() {
         ctx.sync_diag();
-        let attempt_start_ns = core.cached_now_ns();
-
         match session.run(&mut ctx).await {
-            Ok(()) | Err(MidgeError::Cancelled) => {
-                break;
-            }
+            Ok(()) | Err(MidgeError::Cancelled) => {}
             Err(err) => {
                 let kind = err.kind();
                 core.metrics.record_error_kind(kind);
@@ -1451,27 +1414,6 @@ async fn run_bot_lifecycle(
                     }),
                     format_args!("执行异常 [{}]: {err}", kind.as_str()),
                 );
-                if policy == ErrorPolicy::ExitBot || core.is_stopping() {
-                    break;
-                }
-
-                if core.cached_now_ns().saturating_sub(attempt_start_ns) >= 5_000_000_000 {
-                    backoff.reset();
-                }
-
-                ctx.set_stage(None);
-                state_guard.set_backoff(true);
-                core.metrics
-                    .bot_restarts_total
-                    .set(core.metrics.bot_restarts_total.get().wrapping_add(1));
-
-                let delay = backoff.next_delay();
-                let wait_res = ctx.sleep(delay).await;
-
-                state_guard.set_backoff(false);
-                if wait_res.is_err() {
-                    break;
-                }
             }
         }
     }

@@ -112,6 +112,24 @@ impl MidgeError {
             }
         }
     }
+
+    /// 是否属于通常可在业务层尝试退避重连的瞬时网络/断连/超时错误。
+    ///
+    /// 返回 `false` 表示协议破坏、缓冲溢出、配置错误、主动取消或业务自定义错误，
+    /// 业务脚本通常应直接向上返回让当前 Bot 终止并暴露故障。
+    #[inline]
+    pub const fn is_transient_network(&self) -> bool {
+        matches!(
+            self,
+            Self::Connect(_) | Self::Io(_) | Self::Closed | Self::Timeout
+        )
+    }
+
+    /// 是否因框架停机/进入收尾阶段被主动取消（多连接场景便于拦截次级连接取消并继续完成主连接优雅登出）。
+    #[inline]
+    pub const fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled)
+    }
 }
 
 impl fmt::Display for MidgeError {

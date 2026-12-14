@@ -11,10 +11,7 @@ use midge::log::LogLevel;
 use midge::runner::{EngineConfig, run_case};
 use midge_bench_server::BenchServerHandle;
 use midge_demo::build_demo_registry;
-use midge_demo::cases::game_duplex::GameDuplexCase;
-use midge_demo::cases::http_login::HttpLoginCase;
-use midge_demo::cases::tcp_echo::TcpEchoCase;
-use midge_demo::cases::udp_burst::UdpBurstCase;
+use midge_demo::cases::{game_duplex, http_login, tcp_echo, udp_burst};
 
 #[test]
 fn all_registered_cases_conform_to_env_schema_rules() {
@@ -64,7 +61,7 @@ fn e2e_game_duplex_heartbeat_pb_rpc_skip_streaming_and_graceful_logout() {
         ..EngineConfig::default()
     };
 
-    let report = run_case(&GameDuplexCase, cfg, &env).expect("game_duplex 压测执行失败");
+    let report = run_case(&game_duplex::case(), cfg, &env).expect("game_duplex 压测执行失败");
     assert_eq!(report.final_metrics.errors_total, 0);
     assert_eq!(report.final_metrics.active_bots, 0);
     assert_eq!(report.final_metrics.active_tcp_conns, 0);
@@ -76,14 +73,20 @@ fn e2e_game_duplex_heartbeat_pb_rpc_skip_streaming_and_graceful_logout() {
         "全部 16 个 Bot 应在优雅收尾窗口内完成登出（实测 {}）",
         server.counters.tcp_logouts_in.load(Ordering::Relaxed)
     );
-    // 白名单槽位顺序：0=login, 1=heartbeat, 2=pb_rpc, 3=pb_rpc_untracked, 4=logout。
+    // 白名单槽位顺序：0=login, 1=heartbeat, 2=pb_rpc, 3=logout。
     let (login_tx, login_rx, login_lat) = report.final_metrics.protocol_slot_counts(0).unwrap();
     assert_eq!(login_tx, 16);
     assert_eq!(login_rx, 16);
     assert_eq!(login_lat, 16);
     let (rpc_tx, rpc_rx, rpc_lat) = report.final_metrics.protocol_slot_counts(2).unwrap();
+    let rpc_stats = report.final_metrics.rpc_slot_counts(2).unwrap();
+    assert!(rpc_stats.tracked);
+    assert_eq!(rpc_stats.expired_total, 0);
+    assert_eq!(rpc_stats.untracked_tx_total, 0);
+    assert_eq!(rpc_stats.unmatched_rx_total, 0);
     assert!(rpc_tx >= 16 && rpc_rx >= 16 && rpc_lat == rpc_rx);
-    let (logout_tx, logout_rx, _) = report.final_metrics.protocol_slot_counts(4).unwrap();
+    assert_eq!(rpc_tx, rpc_rx + rpc_stats.aborted_total);
+    let (logout_tx, logout_rx, _) = report.final_metrics.protocol_slot_counts(3).unwrap();
     assert_eq!(
         logout_tx, 16,
         "全部 16 个 Bot 应发送登出包（实测 {logout_tx}）"
@@ -113,7 +116,7 @@ fn e2e_tcp_echo_login_fire_and_forget_and_zero_conn_leak() {
         ..EngineConfig::default()
     };
 
-    let report = run_case(&TcpEchoCase, cfg, &env).expect("tcp_echo 压测执行失败");
+    let report = run_case(&tcp_echo::case(), cfg, &env).expect("tcp_echo 压测执行失败");
     assert_eq!(report.run_id, "test-tcp-001");
     assert_eq!(report.final_metrics.errors_total, 0);
     assert_eq!(report.final_metrics.active_bots, 0);
@@ -151,7 +154,7 @@ fn e2e_udp_burst_batched_echo_and_zero_socket_leak() {
         ..EngineConfig::default()
     };
 
-    let report = run_case(&UdpBurstCase, cfg, &env).expect("udp_burst 压测执行失败");
+    let report = run_case(&udp_burst::case(), cfg, &env).expect("udp_burst 压测执行失败");
     assert_eq!(report.final_metrics.errors_total, 0);
     assert_eq!(report.final_metrics.active_udp_conns, 0);
     assert!(report.final_metrics.tx_packets_total >= 200);
@@ -205,7 +208,7 @@ fn e2e_http_login_keepalive_and_prometheus_scrape() {
         ..EngineConfig::default()
     };
 
-    let report = run_case(&HttpLoginCase, cfg, &env).expect("http_login 压测执行失败");
+    let report = run_case(&http_login::case(), cfg, &env).expect("http_login 压测执行失败");
     let scraped = scrape_thread.join().expect("scrape thread panicked");
 
     assert_eq!(report.final_metrics.errors_total, 0);
@@ -221,36 +224,140 @@ fn e2e_http_login_keepalive_and_prometheus_scrape() {
 }
 
 #[test]
-fn e2e_reconnect_backoff_prevents_storm_and_leaks() {
-    // 绑定并立刻释放一个本地端口，确保连接被拒绝以触发 Bot 重启与抖动退避逻辑。
+fn e2e_business_reconnect_backoff_prevents_storm_and_leaks() {
+    // 绑定并立刻释放一个本地端口，验证 game_duplex 业务侧抖动退避重连受上限约束、无惊群且无资源泄漏。
     let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind dead port");
     let dead_addr = dead_listener.local_addr().expect("dead addr");
     drop(dead_listener);
 
     let mut env = MapEnv::new();
-    env.insert("TCP_ECHO_TARGET_ADDR", dead_addr.to_string())
-        .insert("TCP_ECHO_TIMEOUT_MS", "200");
+    env.insert("GAME_DUPLEX_TARGET_ADDR", dead_addr.to_string())
+        .insert("GAME_DUPLEX_TIMEOUT_MS", "300")
+        .insert("GAME_DUPLEX_HEARTBEAT_MS", "100")
+        .insert("GAME_DUPLEX_MAX_RECONNECT_COUNT", "2");
 
     let cfg = EngineConfig {
         run_id: "test-backoff-001".to_string(),
-        bots: 16,
+        bots: 8,
         spawn_rate: 1000.0,
-        duration_sec: 1,
-        backoff_base_ms: 100,
-        backoff_max_ms: 400,
+        duration_sec: 3,
         log_level: LogLevel::Warn,
         summary_interval_sec: 0,
         install_signal_handlers: false,
         ..EngineConfig::default()
     };
 
-    let report = run_case(&TcpEchoCase, cfg, &env).expect("退避重启回归测试失败");
-    // 确认确实触发了退避重启，且在抖动指数退避下不会发生空转死循环（1 秒内 16 个 Bot 重试次数受控）。
-    assert!(report.final_metrics.bot_restarts_total >= 16);
-    assert!(report.final_metrics.bot_restarts_total < 500);
+    let report = run_case(&game_duplex::case(), cfg, &env).expect("业务退避重连回归测试失败");
+    // 每个 Bot 初始建连 1 次 + 最多退避重连 2 次 = 3 次建连尝试；超过上限后返回 Err 终止该 Bot（绝不无限空转）。
+    assert_eq!(report.final_metrics.connect_err_total, 24);
+    assert_eq!(report.final_metrics.errors_total, 8);
     assert_eq!(report.final_metrics.active_bots, 0);
-    assert_eq!(report.final_metrics.backoff_bots, 0);
     assert_eq!(report.final_metrics.active_tcp_conns, 0);
+    assert_eq!(report.final_metrics.buf_pool_in_use, 0);
+}
+
+#[test]
+fn e2e_game_duplex_recovers_after_mid_session_disconnect() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    use midge::pb_wire::{write_u32_field, write_u64_field};
+    use midge_demo::proto::{
+        HEADER_LEN, OP_HEARTBEAT_REQ, OP_HEARTBEAT_RESP, OP_LOGIN_REQ, OP_LOGIN_RESP,
+        OP_LOGOUT_REQ, OP_LOGOUT_RESP, OP_PB_RPC_REQ, OP_PB_RPC_RESP, encode_frame,
+        try_decode_frame,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock reconnect server");
+    let addr = listener.local_addr().expect("local addr");
+    let total_conns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let total_conns_srv = std::sync::Arc::clone(&total_conns);
+
+    let srv = std::thread::spawn(move || {
+        // 第 1 条连接：登录完成后立即主动断开，触发业务重连；
+        // 第 2 条连接：正常响应登录、心跳、PB RPC 与优雅登出。
+        for conn_idx in 0..2_usize {
+            let (mut stream, _) = listener.accept().expect("accept client");
+            total_conns_srv.fetch_add(1, Ordering::Relaxed);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut in_buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            let mut out = midge::ReusableBuf::with_capacity(256);
+
+            'conn: loop {
+                match stream.read(&mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => in_buf.extend_from_slice(&tmp[..n]),
+                }
+                while let Ok(Some((consumed, hdr))) = try_decode_frame(&in_buf) {
+                    out.clear();
+                    match hdr.opcode {
+                        OP_LOGIN_REQ => {
+                            let token = 0xCAFE_u64.to_be_bytes();
+                            let _ = encode_frame(&mut out, OP_LOGIN_RESP, 0, &token);
+                            let _ = stream.write_all(out.as_slice());
+                            if conn_idx == 0 {
+                                // 首条连接在登录回包后立刻踢断，验证业务重连恢复。
+                                let _ = stream.shutdown(std::net::Shutdown::Both);
+                                break 'conn;
+                            }
+                        }
+                        OP_HEARTBEAT_REQ => {
+                            let body = hdr.token_u64.to_be_bytes();
+                            let _ = encode_frame(&mut out, OP_HEARTBEAT_RESP, 0, &body);
+                            let _ = stream.write_all(out.as_slice());
+                        }
+                        OP_PB_RPC_REQ => {
+                            let mut pb = midge::ReusableBuf::with_capacity(64);
+                            let _ = write_u64_field(&mut pb, 1, hdr.token_u64);
+                            let _ = write_u32_field(&mut pb, 2, 100);
+                            let _ = encode_frame(&mut out, OP_PB_RPC_RESP, 0, pb.as_slice());
+                            let _ = stream.write_all(out.as_slice());
+                        }
+                        OP_LOGOUT_REQ => {
+                            let body = hdr.token_u64.to_be_bytes();
+                            let _ = encode_frame(&mut out, OP_LOGOUT_RESP, 0, &body);
+                            let _ = stream.write_all(out.as_slice());
+                            break 'conn;
+                        }
+                        _ => {}
+                    }
+                    in_buf.drain(..consumed.max(HEADER_LEN));
+                }
+            }
+        }
+    });
+
+    let mut env = MapEnv::new();
+    env.insert("GAME_DUPLEX_TARGET_ADDR", addr.to_string())
+        .insert("GAME_DUPLEX_TIMEOUT_MS", "800")
+        .insert("GAME_DUPLEX_HEARTBEAT_MS", "200")
+        .insert("GAME_DUPLEX_ACTION_MS", "50")
+        .insert("GAME_DUPLEX_TRIGGER_BIG_PUSH", "false")
+        .insert("GAME_DUPLEX_MAX_RECONNECT_COUNT", "3");
+
+    let cfg = EngineConfig {
+        run_id: "test-biz-reconnect-recover".to_string(),
+        bots: 1,
+        spawn_rate: 100.0,
+        duration_sec: 1,
+        log_level: LogLevel::Warn,
+        summary_interval_sec: 0,
+        install_signal_handlers: false,
+        ..EngineConfig::default()
+    };
+
+    let report = run_case(&game_duplex::case(), cfg, &env).expect("业务断线重连恢复测试失败");
+    srv.join().expect("mock reconnect server panicked");
+
+    assert_eq!(total_conns.load(Ordering::Relaxed), 2);
+    assert_eq!(report.final_metrics.connect_ok_total, 2);
+    assert_eq!(report.final_metrics.errors_total, 0);
+    assert_eq!(report.final_metrics.active_bots, 0);
+    assert_eq!(report.final_metrics.active_tcp_conns, 0);
+    assert_eq!(report.final_metrics.buf_pool_in_use, 0);
+    let (_, rpc_rx, rpc_samples) = report.final_metrics.protocol_slot_counts(2).unwrap();
+    assert!(rpc_rx > 0 && rpc_samples == rpc_rx);
 }
 
 #[test]
@@ -290,7 +397,7 @@ fn e2e_staggered_ticker_keeps_live_packet_flow_smooth() {
         ..EngineConfig::default()
     };
 
-    let report = run_case(&UdpBurstCase, cfg, &env).expect("相位平滑集成测试失败");
+    let report = run_case(&udp_burst::case(), cfg, &env).expect("相位平滑集成测试失败");
     let deltas = sampler.join().expect("sampler panicked");
     assert_eq!(report.final_metrics.errors_total, 0);
 

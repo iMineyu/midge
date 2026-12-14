@@ -11,9 +11,9 @@
 1. **严守单进程单核**：压测主循环永远跑在单个 OS 线程上（可选 Linux `MIDGE_CPU_CORE` 绑定主线程到指定核心），禁止在压测热路径引入多线程池、`Arc<Mutex<...>>` 或跨线程任务窃取。单核跑满时由外部拆分量级再起独立进程，不在进程内做多核并发。
 2. **框架不碰业务协议**：不要把具体业务的解包、加解密、Protobuf 结构体或特定 `seq_id` 假设塞进 `crates/midge`。TCP 发包不能假设一定有包 ID，也不能假设成功后一定有回包。
 3. **热路径零无谓分配**：收发包高频循环中，禁止反复 `Vec::new()`、`String::from()`、`format!()`、`Box::new()`。必须复用连接共享热缓冲与 Bot 自身持有的有界容器。
-4. **严防内存泄漏**：禁止在 Bot 状态中存放无容量上限、只增不减的 `Vec`、`HashMap`、`BTreeMap`、`VecDeque`。必须使用框架提供的有界/可淘汰容器，并在 Bot 重启时调用 `reset()` 原地清空复用。
+4. **严防内存泄漏**：禁止在 Bot 状态中存放无容量上限、只增不减的 `Vec`、`HashMap`、`BTreeMap`、`VecDeque`。必须使用框架提供的有界/可淘汰容器（`ReusableBuf`、`RingQueue`、`BoundedTtlMap`、`RpcTracker`），并在业务显式重连前清空会话级缓冲原地复用。
 5. **严禁在单核主循环内阻塞**：禁止调用 `std::thread::sleep`、阻塞 DNS 解析或长耗时同步死循环。域名解析须在 `build_factory` 启动期通过 `midge::env::resolve_socket_addr` 完成一次；单次任务 `poll` 超过 `MIDGE_SLOW_POLL_WARN_MS`（默认 5ms）会触发慢任务告警与 `midge_slow_poll_total` 计数。
-6. **所有文档与注释必须说人话**：用简明中文写清楚“干什么用、前置条件是什么、发压行为是什么”，禁止写空洞废话或只把函数名翻译一遍的无效注释。
+6. **所有文档与注释必须说人话（不限定自然语言语种）**：使用团队统一的偏好语言（如中文或英文）写清“干什么用、前置条件是什么、发压行为与副作用是什么”，禁止写空洞废话、只复述代码字面的噪音注释或无条件绝对性能承诺。
 
 ## 2. 目录结构与复用规范
 
@@ -31,16 +31,30 @@ docs/                  # 架构设计与单核性能基线文档
 scripts/               # 质量门禁与基准脚本
 ```
 
-**用例复用与状态机编写范式：**
+**用例编写、分层与注释规范（v0.2 推荐范式）：**
 
-- **公共流程必须下沉到 `flows/`**：例如登录鉴权、拉区服列表等会在多个用例中复用的逻辑，必须抽成 `flows/<flow_name>.rs`，禁止在多个用例之间复制粘贴。
-- **主动 + 被动 + 心跳全双工模型**：
-  - 简单请求-响应循环可直接顺序 `send_with` + `recv_decide_with`；
-  - 真实游戏/IM 客户端需同时处理**服务端异步推送（被动）+ 定时心跳 + 主动发包**，应优先使用框架提供的零分配 `select2` / `select3_fair` 或协议无关的 `run_tcp_duplex` / `run_tls_duplex` / `run_ws_duplex`（共享 `&mut S` 与 `&mut BotCtx`，拥有独立 `read_timeout`，配合 `HeartbeatConfig` 把错峰心跳调度交给框架，完整示范见 `crates/midge-demo/src/cases/game_duplex.rs`）。
+- **四层业务仓分工与扩展分层**：
+  - 业务仓按 `proto/`（帧头、PB 局部解码、加解密）→ `client/`（包装 `TcpEvents`/`TlsEvents`/`WsEvents` 与心跳收发）→ `flows/`（`env_group!` 公共参数组、登录、重连封装、优雅登出）→ `cases/`（纯压测剧本，单文件通常 60–180 行）分层，禁止在多个用例间复制粘贴登录/拆包/登出逻辑；
+  - **上游框架规范与业务局部规则分层**：业务仓接入后应在其自身仓库维护本地 `AGENTS.md`（及可选 `.agents/skills/<biz>-loadtest/SKILL.md`），记录本业务协议约定、账号池/环境规则、已沉淀的 `flows/` 清单、允许忽略的业务错误码及扩展的用例注释字段；不要直接修改上游 `midge-onboard` Skill，避免同步框架更新时冲突。
+- **单一脚本优先入口（无引擎隐式重启，无 OOP 壳子与链式 Builder）**：
+  - 所有用例统一使用 `midge::script(run)`（普通 `async fn run(&mut BotCtx, &Config) -> Result<()>`）；每个 Bot 在其生命周期内**仅运行一次 `run`**，引擎绝不在 `Err` 后静默重跑脚本（避免账号初始化/创角被误重做或引发协议状态错乱）；
+  - 一次性初始化（如账号初始化、长期凭证）和复用有界容器（`ReusableBuf`、`RpcTracker`、`BoundedTtlMap`，可按 `ctx.conn_buf_bytes()` 定容）直接声明为 `run()` 顶部的局部变量（每 Bot 分配一次，热路径零分配）；
+  - 静态注册优先使用 `CaseRegistry::try_register` 防止重名覆盖；旧版 `BotCase`/`CaseFactory`/`BotSession` 仍保留作为底层扩展接口。
+- **显式业务重连与非线性多阶段流转**：
+  - 断线重连（带 Token 热恢复、重登网关、主动断连压测）和非线性阶段跳转（如 `Lobby ⇄ Matching ⇄ Battle`、切服）一律在业务代码内通过普通 Rust 控制流（`while !ctx.is_stopping()`、`enum Phase` + `loop`）显式表达；
+  - 瞬时网络异常重连使用 `err.is_transient_network()` 配合 `ctx.backoff(base_ms, max_ms)` 抖动指数退避与显式上限，单次连接的句柄、加密态与局部序号放在会话子函数作用域内随断线自动销毁，重连前仅清空会话级复用容器（`scratch.clear(); rpcs.reset();`），不动 Bot 级一次性状态；协议破坏、缓冲溢出等不可恢复异常直接 `return Err(err)` 让该 Bot 终止并暴露故障（完整示范见 `crates/midge-demo/src/cases/game_duplex.rs`）。
+- **拉取式全双工事件循环（推荐默认模型）**：
+  - 简单串行请求-响应直接使用 `send_with` + `recv_decide_with`；
+  - 真实游戏/IM 全双工及多阶段剧本（如 登录 → 等匹配推送 → 战斗循环 → 登出）优先使用单 Future 拉取驱动 `TcpEvents` / `TlsEvents` / `WsEvents` + 平铺 `EventsConfig`（零链式、零多闭包 `&mut` 冲突，切阶段用 `set_action` 保留心跳相位与读进度，完整示范见 `crates/midge-demo/src/client.rs` 与 `crates/midge-demo/src/cases/game_duplex.rs`）；
+  - **保活红线**：在需要持续心跳与收包的在线阶段，严禁在拉取循环的 `match` 分支里直接长 `ctx.sleep_ms(...)` 或独占读通道等待单一回包，阶段等待与思考时间一律通过 `Deadline` 或节拍在 `next()` 循环内驱动；
   - 不要在每个 Bot 状态里各自新建 `HashMap<CmdId, Box<dyn Fn>>` 路由表，优先用静态 `match` 或进程级只读共享表。
-- **双层状态机范式**：框架内部只管调度运行态（待拉起 / 运行中 / 退避中 / 收尾中 / 已停止），**不定义业务状态**。若需在监控与日志中观察各业务阶段分布，在初始化时注册静态阶段名并调用 `ctx.set_stage(...)`。
-- **优雅收尾下线**：当 `ctx.is_stopping()` / `ctx.is_draining()` 变为 `true` 时，业务循环应及时退出；若需发送优雅登出包并等待登出确认，可使用 `flush_all_draining` / `recv_decide_draining` 在 `drain_timeout_ms` 窗口内完成。
-- **单用例文件头注释**：每个 `cases/*.rs` 文件顶部必须有简短中文说明，讲清：测试目标、依赖的服务/协议、单 Bot 的行为节奏、是否有特殊副作用。
+- **可观测阶段标签**：框架不定义业务状态机，业务流程由普通 Rust `async/await` 控制流表达；如需在 Prometheus 与日志中统计各阶段人数分布，在 `case_spec!` 声明 `stages { ... }` 并调用 `ctx.observe_stage(cfg.stages.xxx)`（旧 `ctx.set_stage` 兼容保留）。
+- **优雅收尾下线**：`TcpEvents`/`TlsEvents`/`WsEvents` 在进入 `Draining` 时返回 `Event::Stopping`，紧接着在 `if ctx.is_draining()` 分支中用共享 `Deadline` + `flush_all_draining` / `recv_decide_draining` 完成优雅登出并继续结算在途 RPC 回包（示范见 `crates/midge-demo/src/flows/logout.rs`）。
+- **四级注释规范（语种中立，保留扩展空间）**：
+  1. **文件头四要素（强制，由 `case_contract.rs` 自动门禁检查）**：每个 `cases/*.rs` 顶部以连续 `//!` 写明 **Goal/目标**、**Dependencies/依赖**、**Pace/节奏**、**Side effects/副作用**；可在同一连续 `//!` 块内自由追加任意业务扩展字段（如 `//! 重连策略:`、`//! Owner:`、`//! Protocol:`；块内如需空行分隔须写 `//!` 避免截断），业务仓也可在自身 `tests/case_contract.rs` 的 `HEADER_FIELDS` 中追加团队自定义必填项；
+  2. **剧本分段置顶布局**：打开 `cases/*.rs` 应先见 `pub fn case()` 与 `async fn run()` 主剧本，并在各业务阶段前加一行意图注释，将辅助配置校验与 `case_spec!` 置于文件底部；
+  3. **高风险边界解释 Why**：凡涉及 `SkipStreaming`、加密重入、RPC 计时口径、写背压排空、收尾截止与重连重置范围，必须说明原因；
+  4. **禁止噪音注释**：严禁复述字面（如 `// 序号加 1`）或无条件绝对性能断言。
 
 ## 3. 环境变量命名与校验规范
 
@@ -79,7 +93,7 @@ scripts/               # 质量门禁与基准脚本
 - 正确示例：`LOGIN_TARGET_ADDR`、`LOGIN_ZONE_ID`、`LOGIN_TIMEOUT_MS`、`BATTLE_MOVE_INTERVAL_MS`。
 - 反例（禁止）：`ADDR`、`TIMEOUT`、`ZONE`、`MIDGE_CASE_LOGIN_TIMEOUT`。
 - `EnvValueType::SocketAddr` 支持直接填 `IP:PORT` 或 `HOST:PORT`（启动期自动完成一次 DNS 解析，热路径零阻塞）。
-- **强类型自描述**：每个用例必须实现 `EnvSchema`（字段名、类型、是否必填、默认值、中文用途说明），支持 `--case <name> --describe-env` 导出完整参数清单。
+- **单源强类型声明（推荐 `case_spec!` / `env_group!`）**：字段 `///` 注释直接生成 `--describe-env` 说明（不限自然语言），支持无引号原生默认值（如 `interval_ms: Duration = 200`），并在编译期强制校验 `Duration`（`_ms`/`_sec`）、`SocketAddr`（`_addr`）与 `SharedRate`（`_rate`）单位后缀，同时把 `metrics` 与 `stages` 强绑定为非 `Option` 槽位。
 
 ## 4. 数据管理、零拷贝丢包与大包避坑规范
 
@@ -102,7 +116,7 @@ scripts/               # 质量门禁与基准脚本
      - 须显式将 `MIDGE_CONN_BUF_BYTES` 设为大于最大单包字节数（默认 8192 超限直接报 `BufOverflow`，绝不静默截断或无限扩容）；
      - 解压缓冲应复用 Bot 自身的有界 `ReusableBuf`，禁止热路径每次 `Vec::new()`；
      - 用 `MIDGE_SPAWN_RATE` 或共享限速器错开全量快照拉取高峰，避免数百 Bot 在同一毫秒同时挂大包半包与集中解压。
-4. **重启必须归零**：Bot 出错重启前必须通过 `Resettable::reset()` 原地清空所有缓冲、加密状态与在途请求表。
+4. **业务显式重连的状态隔离**：单次连接的句柄、加密状态与序号须放在会话子函数局部作用域内随断线自动销毁；跨重连复用的会话级容器（`ReusableBuf`、`RpcTracker`）在业务重连前显式调用 `.clear()` / `.reset()`，一次性 Bot 级状态（如账号凭证）留在重连循环外层保持不变。
 
 ## 5. 发包节奏、限速与监控规范
 
@@ -110,7 +124,7 @@ scripts/               # 质量门禁与基准脚本
 2. **核内限速防惊群**：共享限速通过 `ctx.limiter_slot` / `ctx.acquire_limiter_slot`（内部采用 O(1) GCRA `reserve()` FIFO 预约，彻底消除万级并发抢令牌的惊群效应）。
 3. **耗时统计与白名单监控**：
    - 简单顺序请求-响应优先使用受检的 `conn.last_wire_rtt_ns()`（仅在 `send_ns > 0 && recv_ns >= send_ns` 时返回 `Some`，避免首次写遇背压排队导致 `send_ns == 0` 失真）；
-   - **全双工连接（心跳、主动发包、被动推送交错）严禁直接用 `last_wire_send_ns` 算业务 RTT**（容易被并发心跳覆写），应将 `seq -> submit_ns` 存入 `BoundedTtlMap`，收包按 `seq` 取出后计算 submit-to-recv 耗时，并将表满未登记或超时淘汰样本单独归类（详见 `crates/midge-demo/src/cases/game_duplex.rs`）；
+   - **全双工连接（心跳、主动发包、被动推送交错）严禁直接用 `last_wire_send_ns` 算业务 RTT**（容易被并发心跳覆写），优先使用框架内置有界 `RpcTracker<K>` + `ctx.track(&mut work.rpcs, RpcConfig { ... })`（自动在发送前预检重键与表满策略、按同源 `exact_now_ns()` 统计 submit-to-recv 耗时、自动导出按协议白名单槽位展开的 `midge_rpc_expired_total` / `aborted` / `untracked_tx` / `unmatched_rx` 指标与 `--summary-json` 明细，且在 `Drop` 时自动结算剩余在途请求，详见 `crates/midge-demo/src/cases/game_duplex.rs`）；
    - 细分协议包量与直方图必须通过初始化白名单注册 `MetricSlot(u16)`，严禁动态拼接字符串做指标标签；
    - 框架不内置主观 CI 压测阈值，仅导出纯净的 Prometheus 指标与可选 `--summary-json` 原始快照。
 
@@ -124,7 +138,7 @@ scripts/               # 质量门禁与基准脚本
 
 ## 7. 独立业务仓库接入最小模板
 
-业务方应在独立仓库中以库依赖方式引用 `midge`（不修改 `crates/midge` 核心），并复制 `crates/midge-demo/clippy.toml` 到业务 crate 根目录作为静态防线。下面给出可直接编译并运行 `--list-cases` / `--case ping_demo --describe-env` 的最小自包含入口：
+业务方应在独立仓库中以库依赖方式引用 `midge`（不修改 `crates/midge` 核心），并复制 `crates/midge-demo/clippy.toml` 到业务 crate 根目录作为静态防线。下面给出可直接编译并运行 `--list-cases` / `--case ping_demo --describe-env` 的最小自包含入口（`v0.2` 脚本优先风格）：
 
 ```toml
 # Cargo.toml
@@ -140,141 +154,85 @@ midge = { git = "https://github.com/Ayoro/midge.git", features = ["tls", "ws"] }
 
 ```rust
 // src/main.rs
-use std::future::Future;
+//! Goal: Measure 4-byte TCP echo round-trip latency and verify packet ordering.
+//! Dependencies: A TCP echo server echoing 4-byte big-endian u32 sequences.
+//! Pace: Staggered send per bot with at most one in-flight request at a time.
+//! Side effects: Network traffic only; no persistent server state modified.
+
 use std::io::Write;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use midge::data::Resettable;
-use midge::env::{EnvSchema, EnvValueType, ValidatedEnv};
-use midge::metrics::{MetricRegistry, MetricSlot};
-use midge::{BotCase, BotCtx, BotSession, CaseFactory, CaseRegistry, ParseDecision, Result};
+use midge::{BotCtx, CaseRegistry, MidgeError, ParseDecision, Result, case_spec, script};
 
-struct PingCase;
+async fn run_ping(ctx: &mut BotCtx, cfg: &PingCfg) -> Result<()> {
+    let timeout = Duration::from_secs(3);
+    let conn = ctx.connect_tcp(cfg.target_addr, timeout).await?;
+    let mut ticker = ctx.staggered_ticker(cfg.interval_ms, Duration::ZERO);
+    let slot = cfg.metrics.ping;
+    let mut seq = 0_u32;
 
-impl BotCase for PingCase {
-    fn name(&self) -> &'static str {
-        "ping_demo"
+    // 串行一发一收：仅单条在途请求，可直接采用连接级受检 wire RTT。
+    while !ctx.is_stopping() {
+        ticker.tick().await?;
+        seq = seq.wrapping_add(1);
+
+        conn.send_with(|wb| wb.try_put_u32_be(seq))?;
+        ctx.metrics().record_tx_packet(Some(slot));
+
+        let echoed = conn.recv_decide_with(timeout, decode_u32).await?;
+        ctx.metrics().record_rx_packet(Some(slot));
+
+        // 错序回包直接判定协议异常，不污染成功延迟直方图。
+        if echoed != seq {
+            return Err(MidgeError::protocol_static("echo sequence mismatch"));
+        }
+        if let Some(rtt_ns) = conn.last_wire_rtt_ns() {
+            ctx.metrics().record_latency_ns(slot, rtt_ns);
+        }
     }
-
-    fn description(&self) -> &'static str {
-        "最小自包含 TCP 示例：建连后按错峰节拍发送 4 字节序列并校验回包"
-    }
-
-    fn env_schema(&self) -> EnvSchema {
-        EnvSchema::for_case(self.name())
-            .required(
-                "PING_DEMO_TARGET_ADDR",
-                EnvValueType::SocketAddr,
-                "目标 TCP 服务地址（IP:PORT 或 HOST:PORT）",
-            )
-            .optional(
-                "PING_DEMO_INTERVAL_MS",
-                EnvValueType::U64,
-                "1000",
-                "单 Bot 发包间隔（毫秒）",
-            )
-    }
-
-    fn metric_whitelist(&self) -> &'static [&'static str] {
-        &["ping"]
-    }
-
-    fn build_factory(
-        &self,
-        env: &ValidatedEnv,
-        metrics: &MetricRegistry,
-    ) -> Result<Box<dyn CaseFactory>> {
-        let cfg = PingConfig {
-            target: env.get_addr("PING_DEMO_TARGET_ADDR")?,
-            interval: Duration::from_millis(env.get_u64("PING_DEMO_INTERVAL_MS")?.max(1)),
-            slot_ping: metrics.find_protocol_slot("ping"),
-        };
-        Ok(Box::new(PingFactory { cfg }))
-    }
+    Ok(())
 }
 
-#[derive(Clone, Copy)]
-struct PingConfig {
-    target: SocketAddr,
-    interval: Duration,
-    slot_ping: Option<MetricSlot>,
+// 半包返回 Incomplete 保留前缀字节，满 4 字节后再消费。
+fn decode_u32(buf: &[u8]) -> Result<ParseDecision<u32>> {
+    let Some(bytes) = buf.first_chunk::<4>() else {
+        return Ok(ParseDecision::Incomplete);
+    };
+    Ok(ParseDecision::Emit(4, u32::from_be_bytes(*bytes)))
 }
 
-struct PingFactory {
-    cfg: PingConfig,
-}
-
-impl CaseFactory for PingFactory {
-    fn create_session(&self, _bot_id: u64, _bot_index: u32) -> Box<dyn BotSession> {
-        Box::new(PingSession {
-            cfg: self.cfg,
-            seq: 0,
-        })
-    }
-}
-
-struct PingSession {
-    cfg: PingConfig,
-    seq: u32,
-}
-
-impl Resettable for PingSession {
-    fn reset(&mut self) {
-        self.seq = 0;
-    }
-}
-
-impl BotSession for PingSession {
-    fn run<'a>(
-        &'a mut self,
-        ctx: &'a mut BotCtx,
-    ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
-        Box::pin(async move {
-            let conn = ctx
-                .connect_tcp(self.cfg.target, Duration::from_secs(3))
-                .await?;
-            let mut ticker = ctx.staggered_ticker(self.cfg.interval, Duration::ZERO);
-            loop {
-                ticker.tick().await?;
-                self.seq = self.seq.wrapping_add(1);
-                let seq = self.seq;
-                conn.send_with(|wb| wb.try_put_u32_be(seq))?;
-                ctx.metrics().record_tx_packet(self.cfg.slot_ping);
-                let _echo = conn
-                    .recv_decide_with(Duration::from_secs(3), |buf| {
-                        if buf.len() < 4 {
-                            return Ok(ParseDecision::Incomplete);
-                        }
-                        let val = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
-                        Ok(ParseDecision::Emit(4, val))
-                    })
-                    .await?;
-                ctx.metrics().record_rx_packet(self.cfg.slot_ping);
-                if let (Some(slot), Some(rtt)) = (self.cfg.slot_ping, conn.last_wire_rtt_ns()) {
-                    ctx.metrics().record_latency_ns(slot, rtt);
-                }
-            }
-        })
+case_spec! {
+    /// Minimal TCP echo example: staggered 4-byte sequence roundtrip with order check
+    ping_demo as PingCfg {
+        env {
+            /// Target TCP echo service address (IP:PORT or HOST:PORT)
+            target_addr: SocketAddr,
+            /// Per-bot staggered send interval in milliseconds
+            interval_ms: Duration = 1000,
+        }
+        metrics { ping }
     }
 }
 
 fn main() -> ExitCode {
     let mut registry = CaseRegistry::new();
-    registry.register(PingCase);
+    if let Err(err) = registry.try_register(script(run_ping)) {
+        let _ = writeln!(std::io::stderr(), "registration failed: {err}");
+        return ExitCode::FAILURE;
+    }
     match midge::cli::run_cli(&registry) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            let _ = writeln!(std::io::stderr(), "启动失败: {err}");
+            let _ = writeln!(std::io::stderr(), "run failed: {err}");
             ExitCode::FAILURE
         }
     }
 }
 ```
 
-若需要迁移本仓库的完整全双工游戏示例 `game_duplex`，须一并复制 `crates/midge-demo/src/` 下的 `proto.rs`、`flows/` 与 `cases/game_duplex.rs`，并在你的入口声明 `mod proto; mod flows; mod cases;`。
+若需要迁移本仓库的完整全双工游戏示例 `game_duplex`，须一并复制 `crates/midge-demo/src/` 下的 `proto.rs`、`client.rs`、`flows/` 与 `cases/game_duplex.rs`（以及可选 `tests/case_contract.rs` 门禁测试），并在入口声明 `mod proto; mod client; mod flows; mod cases;`。
 
 AI 协助接入新游戏/IM 协议时，可直接按仓库内 `.agents/skills/midge-onboard/SKILL.md` 的 6 步流程与四级验收门禁执行。
 

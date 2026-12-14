@@ -752,16 +752,30 @@ impl WsHandle {
             .await
     }
 
-    /// 发送一条 Close 控制帧（允许在 `Draining` 优雅收尾窗口内完成发送）。
+    /// 发送一条默认 `1000` 状态码的 Close 控制帧（允许在 `Draining` 优雅收尾窗口内完成发送）。
     pub async fn send_close(&self, timeout: Duration) -> Result<()> {
+        self.send_close_with(1000, &[], timeout).await
+    }
+
+    /// 发送带自定义 RFC 6455 状态码与关闭原因（`reason.len() <= 123`）的 Close 控制帧
+    /// （零堆分配，允许在 `Draining` 优雅收尾窗口内完成发送）。
+    pub async fn send_close_with(&self, code: u16, reason: &[u8], timeout: Duration) -> Result<()> {
         if self.state.borrow().close_state == WsCloseState::Flushed {
             return Ok(());
         }
+        if reason.len() > 123 {
+            return Err(MidgeError::protocol_static(
+                "WebSocket close reason exceeds 123-byte RFC 6455 control frame limit",
+            ));
+        }
+        let mut payload = [0u8; 125];
+        payload[0..2].copy_from_slice(&code.to_be_bytes());
+        payload[2..2 + reason.len()].copy_from_slice(reason);
         let deadline_ns = self
             .cached_now_ns()
             .saturating_add(timeout.as_nanos().min(u128::from(u64::MAX)) as u64);
         let _ = self
-            .send_frame_until(OP_CLOSE, &1000u16.to_be_bytes(), deadline_ns, true)
+            .send_frame_until(OP_CLOSE, &payload[..2 + reason.len()], deadline_ns, true)
             .await?;
         Ok(())
     }

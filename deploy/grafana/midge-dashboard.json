@@ -32,12 +32,11 @@
     {
       "id": 1,
       "type": "timeseries",
-      "title": "Active & Backoff Bots",
+      "title": "Active Bots",
       "gridPos": { "h": 8, "w": 8, "x": 0, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "sum(midge_active_bots{run_id=~\"$run_id\",case=~\"$case\"})", "legendFormat": "active_bots" },
-        { "expr": "sum(midge_backoff_bots{run_id=~\"$run_id\",case=~\"$case\"})", "legendFormat": "backoff_bots" }
+        { "expr": "sum(midge_active_bots{run_id=~\"$run_id\",case=~\"$case\"})", "legendFormat": "active_bots" }
       ]
     },
     {
@@ -96,12 +95,13 @@
     {
       "id": 7,
       "type": "timeseries",
-      "title": "Errors by Category & Restarts (rate/s)",
+      "title": "Errors by Category & RPC Anomalies (rate/s)",
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         { "expr": "sum by (kind) (rate(midge_errors_by_kind_total{run_id=~\"$run_id\",case=~\"$case\"}[15s]))", "legendFormat": "err:{{kind}}" },
-        { "expr": "sum(rate(midge_bot_restarts_total{run_id=~\"$run_id\",case=~\"$case\"}[15s]))", "legendFormat": "restarts/s" }
+        { "expr": "sum by (protocol) (rate(midge_rpc_expired_total{run_id=~\"$run_id\",case=~\"$case\"}[15s]))", "legendFormat": "rpc_expired:{{protocol}}" },
+        { "expr": "sum by (protocol) (rate(midge_rpc_aborted_total{run_id=~\"$run_id\",case=~\"$case\"}[15s]))", "legendFormat": "rpc_aborted:{{protocol}}" }
       ]
     },
     {

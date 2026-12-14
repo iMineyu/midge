@@ -18,3 +18,29 @@ pub trait Resettable {
     /// 原地清空所有运行期临时状态与有界缓冲（禁止重新分配新堆对象）。
     fn reset(&mut self);
 }
+
+impl Resettable for () {
+    #[inline]
+    fn reset(&mut self) {}
+}
+
+impl Resettable for ReusableBuf {
+    #[inline]
+    fn reset(&mut self) {
+        self.clear();
+    }
+}
+
+impl<T> Resettable for RingQueue<T> {
+    #[inline]
+    fn reset(&mut self) {
+        RingQueue::reset(self);
+    }
+}
+
+impl<K: Eq, V> Resettable for BoundedTtlMap<K, V> {
+    #[inline]
+    fn reset(&mut self) {
+        BoundedTtlMap::reset(self);
+    }
+}

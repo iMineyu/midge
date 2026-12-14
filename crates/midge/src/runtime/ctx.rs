@@ -19,7 +19,9 @@ use crate::runtime::ParseDecision;
 use crate::runtime::executor::{BotDiag, extract_native_task_id, set_current_bot_diag};
 use crate::runtime::http::HttpHandle;
 use crate::runtime::reactor::{MioReactor, RawConnId, TcpReadPrep};
-use crate::time::{Clock, RateLimiter, StaggeredSchedule, TimerHandle, TimingWheel};
+use crate::time::{
+    Clock, JitteredBackoff, RateLimiter, StaggeredSchedule, TimerHandle, TimingWheel,
+};
 
 /// 核内无锁共享限速器紧凑句柄（2 字节，热路径 O(1) 连续数组下标访问，零哈希开销）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -274,7 +276,7 @@ pub struct BotCtx {
     bot_id: u64,
     bot_index: u32,
     total_bots: u32,
-    current_stage: Option<StageSlot>,
+    current_stage: Cell<Option<StageSlot>>,
     diag_cell: Rc<Cell<BotDiag>>,
 }
 
@@ -291,7 +293,7 @@ impl BotCtx {
             bot_id,
             bot_index,
             total_bots,
-            current_stage: None,
+            current_stage: Cell::new(None),
             diag_cell,
         };
         ctx.sync_diag();
@@ -328,6 +330,18 @@ impl BotCtx {
         self.total_bots
     }
 
+    /// 当前运行实际生效的单连接溢出缓冲硬上限（字节，对应 `MIDGE_CONN_BUF_BYTES`）。
+    #[inline]
+    pub fn conn_buf_bytes(&self) -> usize {
+        self.core.reactor.borrow().conn_buf_cap()
+    }
+
+    /// 创建以当前 `bot_id` 为确定性种子的带抖动指数退避器，供业务重连循环防惊群使用。
+    #[inline]
+    pub fn backoff(&self, base_ms: u64, max_ms: u64) -> JitteredBackoff {
+        JitteredBackoff::new(self.bot_id, base_ms, max_ms)
+    }
+
     /// 检查压测是否已进入收尾或停止阶段（主循环收到后应跳出并按需执行优雅下线）。
     #[inline]
     pub fn is_stopping(&self) -> bool {
@@ -344,6 +358,7 @@ impl BotCtx {
     #[inline]
     pub fn stage_name(&self) -> &'static str {
         self.current_stage
+            .get()
             .map_or("-", |s| self.core.metrics.registry().stage_name(s))
     }
 
@@ -383,19 +398,42 @@ impl BotCtx {
         self.core.rate_limiters.borrow().find(name)
     }
 
-    /// 切换当前 Bot 所属的业务阶段（同步更新阶段分布指标与日志/诊断上下文）。
-    pub fn set_stage(&mut self, next: Option<StageSlot>) {
-        if self.current_stage == next {
+    /// 切换当前 Bot 所属的业务阶段（同步更新阶段分布指标与日志/诊断上下文；支持 `&BotCtx` 子流程直接调用）。
+    pub fn set_stage(&self, next: Option<StageSlot>) {
+        let prev = self.current_stage.get();
+        if prev == next {
             return;
         }
-        if let Some(prev) = self.current_stage {
-            self.core.metrics.add_stage_bots(prev, -1);
+        if let Some(prev_slot) = prev {
+            self.core.metrics.add_stage_bots(prev_slot, -1);
         }
         if let Some(curr) = next {
             self.core.metrics.add_stage_bots(curr, 1);
         }
-        self.current_stage = next;
+        self.current_stage.set(next);
         self.sync_diag();
+    }
+
+    /// 标记当前 Bot 进入指定可观测阶段（纯监控/日志标签，不驱动业务状态转移）。
+    #[inline]
+    pub fn observe_stage(&self, slot: StageSlot) {
+        self.set_stage(Some(slot));
+    }
+
+    /// 清除当前 Bot 的可观测阶段标记。
+    #[inline]
+    pub fn clear_stage(&self) {
+        self.set_stage(None);
+    }
+
+    /// 绑定一个有界异步 RPC 追踪窗口（仅借用 `tracker`，不长期借用 `BotCtx`，Drop 时自动结算过期与中断项）。
+    #[inline]
+    pub fn track<'work, K: Eq>(
+        &self,
+        tracker: &'work mut crate::rpc::RpcTracker<K>,
+        cfg: crate::rpc::RpcConfig,
+    ) -> crate::rpc::Window<'work, K> {
+        crate::rpc::Window::new(tracker, Rc::clone(&self.core), cfg)
     }
 
     /// 异步休眠指定时长（遇停止信号立即提前返回 `Err(MidgeError::Cancelled)`）。
@@ -1691,6 +1729,10 @@ fn arm_or_update_timer(
     deadline_ns: u64,
     waker: &Waker,
 ) {
+    if deadline_ns == u64::MAX {
+        cancel_registered_timer(slot, core);
+        return;
+    }
     let cur_native = extract_native_task_id(waker);
     if let Some(existing) = slot.as_ref() {
         let same_waker = match cur_native {

@@ -190,6 +190,84 @@ impl<K: Eq, V> BoundedTtlMap<K, V> {
         }
         self.len = 0;
     }
+
+    /// 查询当前全部占用槽位中最早的过期时间（供 `RpcTracker::deadline` 调度唤醒）。
+    #[inline]
+    pub(crate) fn earliest_expire_at_ns(&self) -> Option<u64> {
+        if self.len == 0 {
+            return None;
+        }
+        let mut earliest: Option<u64> = None;
+        for slot in &self.slots {
+            if slot.occupied {
+                earliest = Some(match earliest {
+                    Some(cur) => cur.min(slot.expire_at_ns),
+                    None => slot.expire_at_ns,
+                });
+            }
+        }
+        earliest
+    }
+
+    /// 检查经过 `evict_expired` 清扫后指定键是否仍处于存活占用态。
+    #[inline]
+    pub(crate) fn contains_key_live(&self, key: &K) -> bool {
+        if self.len == 0 {
+            return false;
+        }
+        self.slots
+            .iter()
+            .any(|slot| slot.occupied && slot.key.as_ref() == Some(key))
+    }
+
+    /// 查找首个空闲槽位下标（供 `RpcTracker` 预规划无失败提交）。
+    #[inline]
+    pub(crate) fn find_free_slot(&self) -> Option<usize> {
+        if self.len >= self.slots.len() {
+            return None;
+        }
+        self.slots.iter().position(|slot| !slot.occupied)
+    }
+
+    /// 确定性写入预留的空闲槽位（由调用方先通过 `find_free_slot` 预留，保证发送成功后不会失败）。
+    #[inline]
+    pub(crate) fn insert_at_free_slot(&mut self, idx: usize, key: K, value: V, expire_at_ns: u64) {
+        let slot = &mut self.slots[idx];
+        debug_assert!(!slot.occupied, "reserved TTL map slot must be empty");
+        slot.occupied = true;
+        slot.expire_at_ns = expire_at_ns;
+        slot.key = Some(key);
+        slot.value = Some(value);
+        self.len += 1;
+    }
+
+    /// 按精确键移除存活条目（调用前须先执行 `evict_expired`，不做二次时间判断）。
+    #[inline]
+    pub(crate) fn remove_exact(&mut self, key: &K) -> Option<V> {
+        if self.len == 0 {
+            return None;
+        }
+        for slot in &mut self.slots {
+            if slot.occupied && slot.key.as_ref() == Some(key) {
+                slot.occupied = false;
+                slot.expire_at_ns = 0;
+                slot.key = None;
+                self.len -= 1;
+                return slot.value.take();
+            }
+        }
+        None
+    }
+
+    /// 原地清空所有剩余存活条目并返回被清空数量（供 `RpcTracker` 结算重连/停机中断数）。
+    #[inline]
+    pub(crate) fn clear_and_count(&mut self) -> u64 {
+        let remaining = self.len as u64;
+        if remaining > 0 {
+            self.reset();
+        }
+        remaining
+    }
 }
 
 #[cfg(test)]
