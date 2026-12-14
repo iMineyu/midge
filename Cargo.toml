@@ -1,0 +1,31 @@
+[workspace]
+members = [
+    "crates/midge",
+    "crates/midge-demo",
+    "crates/midge-bench-server",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.88"
+repository = "https://github.com/Ayoro/midge"
+
+[workspace.dependencies]
+getrandom = "0.2"
+httparse = "1.10"
+libc = "0.2"
+mio = { version = "1.0", features = ["os-poll", "net"] }
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+signal-hook = "0.3"
+webpki-roots = "0.26"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = false

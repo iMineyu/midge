@@ -1,0 +1,131 @@
+{
+  "title": "midge — Single-Core Load-Testing Dashboard",
+  "uid": "midge-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "refresh": "5s",
+  "time": { "from": "now-15m", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "run_id",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "prometheus" },
+        "query": "label_values(midge_active_bots, run_id)",
+        "includeAll": true,
+        "multi": false,
+        "refresh": 2
+      },
+      {
+        "name": "case",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "prometheus" },
+        "query": "label_values(midge_active_bots{run_id=~\"$run_id\"}, case)",
+        "includeAll": true,
+        "multi": false,
+        "refresh": 2
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Active & Backoff Bots",
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "sum(midge_active_bots{run_id=~\"$run_id\",case=~\"$case\"})", "legendFormat": "active_bots" },
+        { "expr": "sum(midge_backoff_bots{run_id=~\"$run_id\",case=~\"$case\"})", "legendFormat": "backoff_bots" }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Bots by Business Stage",
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "sum by (stage) (midge_stage_bots{run_id=~\"$run_id\",case=~\"$case\"})", "legendFormat": "{{stage}}" }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Active Connections (TCP / UDP)",
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "sum by (proto) (midge_active_connections{run_id=~\"$run_id\",case=~\"$case\"})", "legendFormat": "{{proto}}" }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Packet Rate (TX / RX / Zero-Copy Skipped)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "sum by (dir) (rate(midge_net_packets_total{run_id=~\"$run_id\",case=~\"$case\"}[15s]))", "legendFormat": "{{dir}} pkt/s" },
+        { "expr": "sum(rate(midge_rx_skipped_packets_total{run_id=~\"$run_id\",case=~\"$case\"}[15s]))", "legendFormat": "rx_skipped pkt/s" }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Network Throughput (MB/s)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "sum by (dir) (rate(midge_net_bytes_total{run_id=~\"$run_id\",case=~\"$case\"}[15s])) / 1048576", "legendFormat": "{{dir}} MB/s" }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Whitelist Protocol Latency (P50 / P95 / P99, ms)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "histogram_quantile(0.50, sum by (le, protocol) (rate(midge_protocol_latency_seconds_bucket{run_id=~\"$run_id\",case=~\"$case\"}[30s]))) * 1000", "legendFormat": "{{protocol}} P50 (ms)" },
+        { "expr": "histogram_quantile(0.95, sum by (le, protocol) (rate(midge_protocol_latency_seconds_bucket{run_id=~\"$run_id\",case=~\"$case\"}[30s]))) * 1000", "legendFormat": "{{protocol}} P95 (ms)" },
+        { "expr": "histogram_quantile(0.99, sum by (le, protocol) (rate(midge_protocol_latency_seconds_bucket{run_id=~\"$run_id\",case=~\"$case\"}[30s]))) * 1000", "legendFormat": "{{protocol}} P99 (ms)" }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Errors by Category & Restarts (rate/s)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "sum by (kind) (rate(midge_errors_by_kind_total{run_id=~\"$run_id\",case=~\"$case\"}[15s]))", "legendFormat": "err:{{kind}}" },
+        { "expr": "sum(rate(midge_bot_restarts_total{run_id=~\"$run_id\",case=~\"$case\"}[15s]))", "legendFormat": "restarts/s" }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Generator Single-Core CPU (%) & Tick Latency (us)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 24 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "midge_process_cpu_percent{run_id=~\"$run_id\",case=~\"$case\"}", "legendFormat": "cpu% ({{instance}})" },
+        { "expr": "midge_loop_recent_max_tick_microseconds{run_id=~\"$run_id\",case=~\"$case\"}", "legendFormat": "recent_max_tick_us ({{instance}})" }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Process RSS (MB) & Overflow BufPool In-Use",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 24 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "midge_process_resident_memory_bytes{run_id=~\"$run_id\",case=~\"$case\"} / 1048576", "legendFormat": "RSS MB ({{instance}})" },
+        { "expr": "midge_buf_pool_in_use{run_id=~\"$run_id\",case=~\"$case\"}", "legendFormat": "buf_pool_in_use ({{instance}})" },
+        { "expr": "rate(midge_slow_poll_total{run_id=~\"$run_id\",case=~\"$case\"}[15s])", "legendFormat": "slow_poll/s ({{instance}})" }
+      ]
+    }
+  ]
+}

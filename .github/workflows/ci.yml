@@ -1,0 +1,145 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      full_matrix:
+        description: "同时运行 macOS 与 Windows 平台矩阵（默认 push 仅跑 Linux 快速门禁）"
+        type: boolean
+        default: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-linux:
+    name: Quality Gate (ubuntu-latest)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Run full quality gate
+        run: ./scripts/check.sh
+
+      - name: Verify standalone external crate template (AGENTS.md §7)
+        run: |
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          cp crates/midge-demo/clippy.toml "$TMP_DIR/clippy.toml"
+          cat > "$TMP_DIR/Cargo.toml" <<EOF
+          [package]
+          name = "midge-standalone-check"
+          version = "0.1.0"
+          edition = "2024"
+
+          [dependencies]
+          midge = { path = "${GITHUB_WORKSPACE}/crates/midge", features = ["tls", "ws"] }
+          EOF
+          mkdir -p "$TMP_DIR/src"
+          python3 - "$TMP_DIR/src/main.rs" <<'PY'
+          import pathlib, re, sys
+          doc = pathlib.Path("AGENTS.md").read_text(encoding="utf-8")
+          sec = doc.split("## 7.", 1)[1].split("## 8.", 1)[0]
+          m = re.search(r"```rust\n(.*?)\n```", sec, re.S)
+          assert m, "未在 AGENTS.md §7 找到独立接入 rust 代码块"
+          pathlib.Path(sys.argv[1]).write_text(m.group(1) + "\n", encoding="utf-8")
+          PY
+          cargo clippy --manifest-path "$TMP_DIR/Cargo.toml" --all-targets -- -D warnings
+          cargo run --manifest-path "$TMP_DIR/Cargo.toml" -- --list-cases | grep -q "ping_demo"
+          cargo run --manifest-path "$TMP_DIR/Cargo.toml" -- --case ping_demo --describe-env | grep -q "PING_DEMO_TARGET_ADDR"
+
+      - name: Linux release smoke benchmark
+        run: |
+          cargo build --release --workspace
+          ./target/release/midge-bench-server >/tmp/srv.log 2>&1 &
+          SRV_PID=$!
+          trap 'kill $SRV_PID 2>/dev/null || true' EXIT
+          sleep 0.3
+          TCP_ECHO_TARGET_ADDR=127.0.0.1:19001 \
+          TCP_ECHO_INTERVAL_MS=10 \
+          TCP_ECHO_LOGIN_RATE=2000 \
+          ./target/release/midge-demo \
+            --case tcp_echo \
+            --run-id ci-linux-tcp \
+            --cpu-core 0 \
+            --bots 500 \
+            --spawn-rate 1000 \
+            --duration-sec 3 \
+            --summary-interval-sec 1 \
+            --summary-json /tmp/ci_smoke.json
+          python3 - <<'PY'
+          import json
+          with open("/tmp/ci_smoke.json", encoding="utf-8") as f:
+              d = json.load(f)
+          print("CI smoke summary:", json.dumps(d))
+          assert d["connect_ok_total"] >= 500, d
+          assert d["tx_packets_total"] > 0, d
+          assert d["rx_packets_total"] > 0, d
+          assert d["errors_total"] == 0, d
+          assert d["active_bots"] == 0, d
+          assert d["active_tcp_conns"] == 0, d
+          assert d["buf_pool_in_use"] == 0, d
+          PY
+
+  check-msrv:
+    name: MSRV Check (Rust 1.88)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust 1.88 (MSRV)
+        uses: dtolnay/rust-toolchain@1.88
+
+      - name: Check workspace & all features under MSRV
+        run: |
+          cargo check --locked --workspace --all-targets
+          cargo check --locked -p midge --all-features --all-targets
+
+  check-extra-os:
+    name: Quality Gate (${{ matrix.os }})
+    if: github.event_name == 'workflow_dispatch' && inputs.full_matrix
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Run full quality gate
+        shell: bash
+        run: ./scripts/check.sh
+
+      - name: Build Windows release binaries
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: cargo build --release --workspace
+
+      - name: Upload Windows release binaries
+        if: matrix.os == 'windows-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: midge-windows-x86_64
+          path: |
+            target/release/midge-bench-server.exe
+            target/release/midge-demo.exe
+          retention-days: 7

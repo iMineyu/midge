@@ -1,0 +1,17 @@
+# 业务用例层额外收紧的静态门禁：严禁在 Bot 状态中引入无上限增长容器，防止长跑 OOM。
+
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "严禁阻塞单核压测主线程，请使用 ctx.sleep() 或 StaggeredTicker" },
+]
+
+disallowed-macros = [
+    { path = "std::println", reason = "禁止直接使用 println!，请使用 midge::log 高性能日志接口" },
+    { path = "std::eprintln", reason = "禁止直接使用 eprintln!，请使用 midge::log 高性能日志接口" },
+    { path = "std::dbg", reason = "禁止提交 dbg! 调试输出" },
+]
+
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "业务用例禁止使用无容量上限的 HashMap，请使用 midge::data::BoundedTtlMap 防止内存泄漏" },
+    { path = "std::collections::BTreeMap", reason = "业务用例禁止使用无容量上限的 BTreeMap，请使用 midge::data::BoundedTtlMap" },
+    { path = "std::collections::VecDeque", reason = "业务用例禁止使用无容量上限的 VecDeque，请使用 midge::data::RingQueue" },
+]

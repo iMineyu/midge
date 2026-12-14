@@ -1,0 +1,101 @@
+syntax = "proto3";
+
+package midge.cluster.v1;
+
+// 跨进程 / 跨机器机器人集群协同协议规范（默认不启用）。
+//
+// 设计定位：
+// 1. midge 单实例严格单核运行，常规压测无需启用本协议，零额外开销。
+// 2. 仅当复杂场景需要“中央协调服务 <-> 多个机器人实例”联动，或“多个机器人集群交换状态/同步阶段”时，
+//    通过可选 feature（cluster-bus）按本协议接入。
+
+// 控制面统一封包（适用于 TCP 长连接 length-prefixed framing 或 gRPC 双向流）。
+message ClusterEnvelope {
+  uint64 seq = 1;           // 消息序号，用于请求/应答关联
+  int64 timestamp_ms = 2;   // 发送端时间戳（毫秒）
+  string run_id = 3;        // 跑测批次 ID（对应 MIDGE_RUN_ID）
+  string instance_id = 4;   // 发送实例唯一标识
+
+  oneof payload {
+    RegisterReq register_req = 10;
+    RegisterResp register_resp = 11;
+    HeartbeatReq heartbeat_req = 12;
+    HeartbeatResp heartbeat_resp = 13;
+
+    BarrierArriveReq barrier_arrive_req = 20;
+    BarrierReleasedNotice barrier_released = 21;
+
+    BroadcastEvent broadcast_event = 30;
+    ControlCommand control_command = 31;
+    ControlAck control_ack = 32;
+  }
+}
+
+// 机器人实例向中央协调服务注册。
+message RegisterReq {
+  string case_name = 1;       // 当前执行的用例名
+  string cluster_role = 2;    // 可选集群角色（如 "attacker" / "audience" / "worker"）
+  uint64 bot_id_start = 3;    // 本实例起始 Bot ID
+  uint32 target_bots = 4;     // 本实例计划运行的机器人数量
+  map<string, string> labels = 5; // 额外标签（如机房、宿主机名）
+}
+
+message RegisterResp {
+  bool accepted = 1;
+  string error_message = 2;
+  uint32 heartbeat_interval_ms = 3; // 建议心跳周期（毫秒）
+  map<string, string> shared_kv = 4; // 启动期统一下发的共享配置（如动态房间号/全局 Token）
+}
+
+// 周期性心跳与轻量状态汇报（不要高频发送，建议 1~5 秒一次）。
+message HeartbeatReq {
+  uint32 active_bots = 1;
+  uint32 active_connections = 2;
+  uint64 tx_packets_total = 3;
+  uint64 rx_packets_total = 4;
+  uint64 errors_total = 5;
+}
+
+message HeartbeatResp {
+  int64 server_time_ms = 1;
+}
+
+// 跨集群同步栅栏：例如等待所有实例完成登录后，由中央服务统一放行进入下一阶段。
+message BarrierArriveReq {
+  string barrier_name = 1;    // 栅栏名（如 "all_logged_in"）
+  uint32 ready_bots = 2;      // 本实例已就绪的 Bot 数
+}
+
+message BarrierReleasedNotice {
+  string barrier_name = 1;
+  uint32 total_ready_bots = 2;
+  bytes attachment = 3;       // 可选附带放行载荷（如开赛参数/目标列表）
+}
+
+// 集群间广播自定义业务消息（如 A 集群创建完房间，将房间列表广播给 B 集群）。
+message BroadcastEvent {
+  string topic = 1;           // 主题名
+  string target_role = 2;     // 目标集群角色，空字符串表示广播给同 run_id 下全部实例
+  bytes body = 3;             // 业务自定义载荷
+}
+
+// 中央服务下发的运行控制指令。
+message ControlCommand {
+  enum Action {
+    ACTION_UNSPECIFIED = 0;
+    ACTION_GRACEFUL_STOP = 1; // 通知实例优雅停止压测
+    ACTION_UPDATE_RATE = 2;   // 动态调整限速阈值
+    ACTION_PAUSE_SPAWN = 3;   // 暂停新拉起机器人
+    ACTION_RESUME_SPAWN = 4;  // 恢复拉起机器人
+  }
+
+  Action action = 1;
+  uint64 rate_limit_per_sec = 2; // 仅 ACTION_UPDATE_RATE 使用
+  string reason = 3;
+}
+
+message ControlAck {
+  uint64 command_seq = 1;
+  bool ok = 2;
+  string message = 3;
+}

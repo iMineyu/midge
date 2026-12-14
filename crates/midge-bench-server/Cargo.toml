@@ -1,0 +1,11 @@
+[package]
+name = "midge-bench-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "本地轻量高性能 Mock TCP/UDP/HTTP 服务端，用于自验吞吐、相位平滑与内存零泄漏"
+
+[dependencies]
+httparse.workspace = true
+mio.workspace = true

@@ -1,0 +1,34 @@
+[package]
+name = "midge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+description = "Single-core high-density stateful long-connection load-testing bot framework in Rust"
+keywords = ["load-testing", "benchmark", "stateful", "mio", "game-server"]
+categories = ["network-programming", "asynchronous", "development-tools::profiling"]
+
+[features]
+default = []
+# 可选跨进程/跨机器集群协同总线（对应 proto/midge_cluster.proto，默认关闭零开销）
+cluster-bus = []
+# 可选非阻塞 TLS / HTTPS 客户端能力（基于 rustls + ring，默认关闭零开销）
+tls = ["dep:rustls", "dep:webpki-roots"]
+# 可选轻量 RFC 6455 WebSocket（ws://，配合 tls feature 自动支持 wss://；仅引入 getrandom 生成强随机掩码）
+ws = ["dep:getrandom"]
+
+[dependencies]
+getrandom = { workspace = true, optional = true }
+httparse.workspace = true
+mio.workspace = true
+rustls = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+signal-hook.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true

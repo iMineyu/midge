@@ -1,0 +1,13 @@
+[package]
+name = "midge-demo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "midge 业务接入示例与 AI 黄金模板（flows 复用 + cases 压测用例）"
+
+[dependencies]
+midge = { path = "../midge" }
+
+[dev-dependencies]
+midge-bench-server = { path = "../midge-bench-server" }

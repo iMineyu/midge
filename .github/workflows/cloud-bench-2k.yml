@@ -1,0 +1,76 @@
+name: Cloud vCPU 2k Benchmark
+
+on:
+  workflow_dispatch:
+
+jobs:
+  bench-2k-linux-vcpu:
+    name: Cloud Linux vCPU 2,000 Bots Benchmark
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Show Cloud vCPU hardware info
+        run: |
+          echo "=== Cloud Linux vCPU Info ==="
+          lscpu | grep -E "Model name|CPU\(s\):|Thread\(s\)|Core\(s\)|MHz" || true
+          uname -a
+
+      - name: Build release
+        run: cargo build --release --workspace
+
+      - name: Run 2,000 Bots sustained benchmark (pinned to isolated vCPU #0)
+        run: |
+          ulimit -n 65535 || true
+          # 将被测 Mock 服务端绑到 vCPU 1..3，压测端 midge 独占 vCPU 0，消除同核争抢
+          taskset -c 1-3 ./target/release/midge-bench-server >/tmp/srv.log 2>&1 &
+          SRV_PID=$!
+          trap 'kill $SRV_PID 2>/dev/null || true' EXIT
+          sleep 0.3
+
+          echo ""
+          echo "=== [CLOUD-1] 2,000 Bots / 200ms (~22.5k pkt/s) / 10s (vCPU #0) ==="
+          TCP_ECHO_TARGET_ADDR=127.0.0.1:19001 \
+          TCP_ECHO_INTERVAL_MS=200 \
+          TCP_ECHO_LOGIN_RATE=2000 \
+          ./target/release/midge-demo \
+            --case tcp_echo \
+            --run-id cloud-2k-200ms \
+            --cpu-core 0 \
+            --bots 2000 \
+            --spawn-rate 1000 \
+            --duration-sec 10 \
+            --summary-interval-sec 2
+
+          echo ""
+          echo "=== [CLOUD-2] 2,000 Bots / 100ms (~45k pkt/s) / 10s (vCPU #0) ==="
+          TCP_ECHO_TARGET_ADDR=127.0.0.1:19001 \
+          TCP_ECHO_INTERVAL_MS=100 \
+          TCP_ECHO_LOGIN_RATE=2000 \
+          ./target/release/midge-demo \
+            --case tcp_echo \
+            --run-id cloud-2k-100ms \
+            --cpu-core 0 \
+            --bots 2000 \
+            --spawn-rate 1000 \
+            --duration-sec 10 \
+            --summary-interval-sec 2
+
+          echo ""
+          echo "=== [CLOUD-3] 2,000 Bots / 50ms (~90k pkt/s) / 10s (vCPU #0) ==="
+          TCP_ECHO_TARGET_ADDR=127.0.0.1:19001 \
+          TCP_ECHO_INTERVAL_MS=50 \
+          TCP_ECHO_LOGIN_RATE=2000 \
+          ./target/release/midge-demo \
+            --case tcp_echo \
+            --run-id cloud-2k-50ms \
+            --cpu-core 0 \
+            --bots 2000 \
+            --spawn-rate 1000 \
+            --duration-sec 10 \
+            --summary-interval-sec 2

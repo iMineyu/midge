@@ -1,0 +1,31 @@
+# 本地压测观测栈（默认仅绑定 127.0.0.1 回环端口，避免在公网或共享局域网暴露匿名 Grafana / Pushgateway）。
+# 生产或远程部署请自行修改管理密码、关闭匿名访问并配置反向代理鉴权。
+services:
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  pushgateway:
+    image: prom/pushgateway:v1.10.0
+    ports:
+      - "127.0.0.1:9091:9091"
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/midge-dashboard.json:/var/lib/grafana/dashboards/midge-dashboard.json:ro
+    depends_on:
+      - prometheus
