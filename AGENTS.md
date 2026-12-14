@@ -149,7 +149,7 @@ edition = "2024"
 
 [dependencies]
 # 默认零多余依赖，按需开启 tls / ws / cluster-bus
-midge = { git = "https://github.com/Ayoro/midge.git", features = ["tls", "ws"] }
+midge = { git = "https://github.com/iMineyu/midge.git", features = ["tls", "ws"] }
 ```
 
 ```rust

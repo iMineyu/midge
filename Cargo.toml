@@ -11,7 +11,7 @@ version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.88"
-repository = "https://github.com/Ayoro/midge"
+repository = "https://github.com/iMineyu/midge"
 
 [workspace.dependencies]
 getrandom = "0.2"
